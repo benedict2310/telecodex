@@ -65,6 +65,8 @@ export type BlackboxStatus = {
   activeCount: number;
   hungCount: number;
   active: Array<ActiveTurnRecord & { ageMs: number; hung: boolean }>;
+  corruptActiveCount: number;
+  corruptActiveFiles: string[];
   recentEvents: BlackboxEvent[];
 };
 
@@ -73,6 +75,7 @@ export class BlackboxRecorder {
   readonly eventsDir: string;
   readonly activeDir: string;
   readonly completedDir: string;
+  private readonly turnQueues = new Map<string, Promise<void>>();
 
   constructor(
     readonly stateDir: string,
@@ -102,44 +105,52 @@ export class BlackboxRecorder {
       updatedAt: now,
       lastPhase: "received",
     };
-    void this.persistActive(record).catch((error) => this.logWriteError(error));
-    void this.appendEvent(record.turnId, "received", publicTurnMeta(record)).catch((error) => this.logWriteError(error));
+    void this.enqueueTurnWrite(record.turnId, async () => {
+      await this.persistActive(record);
+      await this.appendEvent(record.turnId, "received", publicTurnMeta(record));
+    }).catch((error) => this.logWriteError(error));
     return record;
   }
 
   async record(turnId: string, phase: string, data: Record<string, unknown> = {}): Promise<void> {
     if (!this.enabled) return;
-    await this.appendEvent(turnId, phase, sanitizePayload(data));
-    await this.updateActive(turnId, (record) => {
-      record.updatedAt = nowIso();
-      record.lastPhase = phase;
-      if (phase === "first_delta" && !record.firstDeltaAt) {
-        record.firstDeltaAt = record.updatedAt;
-      }
-      return record;
+    await this.enqueueTurnWrite(turnId, async () => {
+      await this.appendEvent(turnId, phase, sanitizePayload(data));
+      await this.updateActive(turnId, (record) => {
+        record.updatedAt = nowIso();
+        record.lastPhase = phase;
+        if (phase === "first_delta" && !record.firstDeltaAt) {
+          record.firstDeltaAt = record.updatedAt;
+        }
+        return record;
+      });
     });
   }
 
   async finish(turnId: string, status: BlackboxStatusValue, data: Record<string, unknown> = {}): Promise<void> {
     if (!this.enabled) return;
-    const now = nowIso();
-    await this.appendEvent(turnId, status, sanitizePayload(data));
-    const record = await this.readActive(turnId);
-    if (!record) return;
-    record.status = status;
-    record.updatedAt = now;
-    record.completedAt = now;
-    record.lastPhase = status;
-    record.durationMs = Date.parse(now) - Date.parse(record.startedAt);
-    if (typeof data.errorClass === "string") record.errorClass = data.errorClass;
-    if (typeof data.errorMessage === "string") record.errorMessage = sanitizeText(data.errorMessage, 500);
-    await ensureDir(this.completedDir);
-    await writeJsonAtomic(path.join(this.completedDir, `${turnId}.json`), record);
-    await unlink(this.activePath(turnId)).catch(() => {});
+    await this.enqueueTurnWrite(turnId, async () => {
+      const now = nowIso();
+      await this.appendEvent(turnId, status, sanitizePayload(data));
+      const record = await this.readActive(turnId);
+      if (!record) return;
+      record.status = status;
+      record.updatedAt = now;
+      record.completedAt = now;
+      record.lastPhase = status;
+      record.durationMs = Date.parse(now) - Date.parse(record.startedAt);
+      if (typeof data.errorClass === "string") record.errorClass = data.errorClass;
+      if (typeof data.errorMessage === "string") record.errorMessage = sanitizeText(data.errorMessage, 500);
+      await ensureDir(this.completedDir);
+      await writeJsonAtomic(path.join(this.completedDir, `${turnId}.json`), record);
+      await unlink(this.activePath(turnId)).catch(() => {});
+    });
   }
 
   async status(): Promise<BlackboxStatus> {
-    const active = await this.listActive();
+    await this.flushTurnQueues();
+    const activeState = await this.listActive();
+    const active = activeState.records;
     const now = Date.now();
     const withAges = active.map((record) => {
       const ageMs = Math.max(0, now - Date.parse(record.startedAt));
@@ -148,13 +159,15 @@ export class BlackboxRecorder {
     const recentEvents = await this.readRecentEvents();
     const hungCount = withAges.filter((record) => record.hung).length;
     return {
-      ok: hungCount === 0,
+      ok: hungCount === 0 && activeState.corruptFiles.length === 0,
       stateDir: this.stateDir,
       blackboxDir: this.blackboxDir,
       hungTurnMs: this.hungTurnMs,
       activeCount: withAges.length,
       hungCount,
       active: withAges,
+      corruptActiveCount: activeState.corruptFiles.length,
+      corruptActiveFiles: activeState.corruptFiles,
       recentEvents,
     };
   }
@@ -187,21 +200,25 @@ export class BlackboxRecorder {
     }
   }
 
-  private async listActive(): Promise<ActiveTurnRecord[]> {
+  private async listActive(): Promise<{ records: ActiveTurnRecord[]; corruptFiles: string[] }> {
     try {
       await ensureDir(this.activeDir);
       const files = await readdir(this.activeDir);
       const records: ActiveTurnRecord[] = [];
+      const corruptFiles: string[] = [];
       for (const file of files.filter((value) => value.endsWith(".json"))) {
         try {
           records.push(JSON.parse(await readFile(path.join(this.activeDir, file), "utf8")) as ActiveTurnRecord);
         } catch {
-          // Ignore corrupt partial files; atomic writes should prevent this.
+          corruptFiles.push(file);
         }
       }
-      return records.sort((left, right) => left.startedAt.localeCompare(right.startedAt));
+      return {
+        records: records.sort((left, right) => left.startedAt.localeCompare(right.startedAt)),
+        corruptFiles: corruptFiles.sort(),
+      };
     } catch {
-      return [];
+      return { records: [], corruptFiles: [] };
     }
   }
 
@@ -218,6 +235,21 @@ export class BlackboxRecorder {
     } catch {
       return [];
     }
+  }
+
+  private enqueueTurnWrite(turnId: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.turnQueues.get(turnId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(task);
+    this.turnQueues.set(turnId, next.finally(() => {
+      if (this.turnQueues.get(turnId) === next) {
+        this.turnQueues.delete(turnId);
+      }
+    }));
+    return next;
+  }
+
+  private async flushTurnQueues(): Promise<void> {
+    await Promise.allSettled([...this.turnQueues.values()]);
   }
 
   private activePath(turnId: string): string {
@@ -253,6 +285,12 @@ export function formatBlackboxStatusPlain(status: BlackboxStatus): string {
     `Hung turns: ${status.hungCount}`,
     `Hung threshold: ${Math.round(status.hungTurnMs / 1000)}s`,
   ];
+  if (status.corruptActiveCount > 0) {
+    lines.push(`Corrupt active files: ${status.corruptActiveCount}`);
+    for (const file of status.corruptActiveFiles.slice(0, 5)) {
+      lines.push(`- CORRUPT ${file}`);
+    }
+  }
   for (const record of status.active.slice(0, 5)) {
     lines.push(
       `- ${record.hung ? "HUNG" : "RUNNING"} ${record.turnId.slice(0, 8)} age=${formatDuration(record.ageMs)} phase=${record.lastPhase} thread=${record.threadId ?? "-"}`,
@@ -331,7 +369,7 @@ async function ensureDir(dir: string): Promise<void> {
 
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
   await ensureDir(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
   await writeFile(tmpPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await rename(tmpPath, filePath);
 }

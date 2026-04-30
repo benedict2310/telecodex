@@ -1,5 +1,5 @@
 
-import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, rm, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -69,6 +69,45 @@ describe("BlackboxRecorder", () => {
     expect(status.ok).toBe(false);
     expect(status.hungCount).toBe(1);
     expect(formatBlackboxStatusPlain(status)).toContain("HUNG");
+  });
+
+
+  it("serializes concurrent active writes for one turn", async () => {
+    const recorder = new BlackboxRecorder(dir, { hungTurnMs: 60_000 });
+    const turn = recorder.startTurn({
+      contextKey: "ctx",
+      chatId: 1,
+      workspace: "/workspace",
+      launchProfileId: "workspace",
+      launchProfileLabel: "Workspace Write",
+      launchProfileBehavior: "workspace-write / on-request",
+      sandboxMode: "workspace-write",
+      approvalPolicy: "on-request",
+      input: summarizePromptInput("hello"),
+    });
+
+    await Promise.all(Array.from({ length: 25 }, (_, index) => recorder.record(turn.turnId, `tool_${index}`)));
+    await recorder.finish(turn.turnId, "done");
+
+    const status = await recorder.status();
+    expect(status.ok).toBe(true);
+    expect(status.corruptActiveCount).toBe(0);
+    expect(await readdir(path.join(dir, "blackbox", "active"))).toHaveLength(0);
+  });
+
+  it("fails closed when active files are corrupt", async () => {
+    const recorder = new BlackboxRecorder(dir, { hungTurnMs: 60_000 });
+    const activeDir = path.join(dir, "blackbox", "active");
+    await writeFile(path.join(activeDir, "bad.json"), "{not json", "utf8").catch(async () => {
+      await import("node:fs/promises").then(({ mkdir }) => mkdir(activeDir, { recursive: true }));
+      await writeFile(path.join(activeDir, "bad.json"), "{not json", "utf8");
+    });
+
+    const status = await recorder.status();
+
+    expect(status.ok).toBe(false);
+    expect(status.corruptActiveCount).toBe(1);
+    expect(formatBlackboxStatusPlain(status)).toContain("Corrupt active files: 1");
   });
 
   it("summarizes and redacts prompt previews", () => {
