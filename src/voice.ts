@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { readFile } from "node:fs/promises";
+import { Agent, FormData as UndiciFormData, fetch as undiciFetch } from "undici";
 
 export interface TranscriptionResult {
   text: string;
@@ -31,7 +32,9 @@ Option 2: Set OPENAI_API_KEY for cloud transcription (~$0.006/min):
 const _require = createRequire(import.meta.url);
 let _importModule: (specifier: string) => Promise<unknown> = async (specifier) => _require(specifier);
 let _decodeAudio: (filePath: string) => Promise<Float32Array> = decodeAudioToSamples;
+let _fetch: typeof undiciFetch = undiciFetch;
 let _engine: ParakeetEngine | null = null;
+const openAIDirectDispatcher = new Agent();
 
 export function _setImportHook(hook: (specifier: string) => Promise<unknown>): void {
   _importModule = hook;
@@ -41,9 +44,14 @@ export function _setDecodeHook(hook: (filePath: string) => Promise<Float32Array>
   _decodeAudio = hook;
 }
 
+export function _setFetchHook(hook: typeof undiciFetch): void {
+  _fetch = hook;
+}
+
 export function _resetImportHook(): void {
   _importModule = async (specifier) => _require(specifier);
   _decodeAudio = decodeAudioToSamples;
+  _fetch = undiciFetch;
   _engine = null;
 }
 
@@ -142,16 +150,17 @@ async function transcribeWithOpenAI(filePath: string): Promise<TranscriptionResu
     webm: "audio/webm", flac: "audio/flac",
   };
   const mimeType = mimeTypes[ext] ?? "audio/ogg";
-  const form = new FormData();
-  form.append("file", new Blob([audioBuffer], { type: mimeType }), path.basename(filePath) || "audio.ogg");
-  form.append("model", "whisper-1");
+  const form = new UndiciFormData();
+  form.append("file", new Blob([audioBuffer], { type: mimeType }), getOpenAIUploadName(filePath));
+  form.append("model", getOpenAITranscriptionModel());
 
-  const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+  const response = await _fetch(getOpenAIBaseUrl() + "/audio/transcriptions", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
     },
     body: form,
+    dispatcher: openAIDirectDispatcher,
   });
 
   if (!response.ok) {
@@ -235,6 +244,23 @@ function decodeAudioToSamples(filePath: string): Promise<Float32Array> {
 
 function hasOpenAIApiKey(): boolean {
   return Boolean(process.env.OPENAI_API_KEY?.trim());
+}
+
+function getOpenAIBaseUrl(): string {
+  const raw =
+    process.env.OPENAI_TRANSCRIBE_BASE_URL?.trim() ||
+    process.env.OPENAI_BASE_URL?.trim() ||
+    "https://api.openai.com/v1";
+  return raw.replace(/\/+$/, "");
+}
+
+function getOpenAITranscriptionModel(): string {
+  return process.env.OPENAI_TRANSCRIBE_MODEL?.trim() || "whisper-1";
+}
+
+function getOpenAIUploadName(filePath: string): string {
+  const name = path.basename(filePath) || "audio.ogg";
+  return path.extname(name).toLowerCase() === ".oga" ? name.replace(/\.oga$/i, ".ogg") : name;
 }
 
 function extractTranscribedText(result: unknown): string | undefined {

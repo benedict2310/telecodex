@@ -86,7 +86,7 @@ vi.mock("../src/codex-state.js", () => ({
   listModels: mockCodexState.listModels,
 }));
 
-import { CodexSessionService } from "../src/codex-session.js";
+import { buildCodexConfig, buildCodexEnv, CodexSessionService } from "../src/codex-session.js";
 
 describe("CodexSessionService", () => {
   const usage = {
@@ -120,7 +120,33 @@ describe("CodexSessionService", () => {
     showTurnTokenUsage: false,
     enableTelegramLogin: true,
     enableTelegramReactions: false,
+    blackboxEnabled: true,
+    blackboxHungTurnMs: 15 * 60_000,
+    codexExecpolicyRules: [],
     ...overrides,
+  });
+
+
+  it("filters secrets out of the Codex child environment", () => {
+    process.env.TELEGRAM_BOT_TOKEN = "telegram-secret";
+    process.env.NOTION_TOKEN = "notion-secret";
+    process.env.PATH = "/usr/bin";
+    process.env.HOME = "/home/codex";
+
+    const env = buildCodexEnv("codex-secret");
+
+    expect(env.CODEX_API_KEY).toBe("codex-secret");
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.HOME).toBe("/home/codex");
+    expect(env.TELEGRAM_BOT_TOKEN).toBeUndefined();
+    expect(env.NOTION_TOKEN).toBeUndefined();
+  });
+
+  it("passes execpolicy rule paths into Codex config", () => {
+    expect(buildCodexConfig("never", ["/etc/telecodex/execpolicy/klo.rules"])).toEqual({
+      approval_policy: "never",
+      execpolicy: { user_rules: ["/etc/telecodex/execpolicy/klo.rules"] },
+    });
   });
 
   const createCallbacks = () => ({
@@ -292,6 +318,29 @@ describe("CodexSessionService", () => {
     expect(callbacks.onTextDelta.mock.calls.map(([delta]) => delta)).toEqual(["Hel", "lo", " world"]);
     expect(callbacks.onAgentEnd).toHaveBeenCalledTimes(1);
     expect(service.getInfo().threadId).toBe("thread-123");
+  });
+
+  it("separates consecutive agent_message items into paragraphs", async () => {
+    const service = await CodexSessionService.create(createConfig());
+    const thread = mockState.createdThreads[0];
+    const callbacks = createCallbacks();
+
+    thread.runStreamed.mockResolvedValueOnce({
+      events: streamEvents([
+        { type: "item.started", item: { id: "msg-1", type: "agent_message", text: "Сначала проверю." } },
+        { type: "item.completed", item: { id: "msg-1", type: "agent_message", text: "Сначала проверю." } },
+        { type: "item.started", item: { id: "msg-2", type: "agent_message", text: "Записала." } },
+        { type: "item.completed", item: { id: "msg-2", type: "agent_message", text: "Записала." } },
+        { type: "turn.completed", usage },
+      ]),
+    });
+
+    await service.prompt("hello", callbacks);
+
+    expect(callbacks.onTextDelta.mock.calls.map(([delta]) => delta)).toEqual([
+      "Сначала проверю.",
+      "\n\nЗаписала.",
+    ]);
   });
 
   it("maps command_execution events to tool callbacks", async () => {

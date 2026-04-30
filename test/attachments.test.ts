@@ -115,9 +115,20 @@ describe("buildFileInstructions", () => {
 });
 
 describe("inboxPath / outboxPath", () => {
+  afterEach(() => {
+    delete process.env.TELECODEX_STATE_DIR;
+  });
+
   it("returns deterministic paths", () => {
     expect(inboxPath("/workspace", "turn-1")).toBe(path.join("/workspace", ".telecodex", "inbox", "turn-1"));
     expect(outboxPath("/workspace", "turn-1")).toBe(path.join("/workspace", ".telecodex", "turns", "turn-1", "out"));
+  });
+
+  it("uses TELECODEX_STATE_DIR when configured", () => {
+    process.env.TELECODEX_STATE_DIR = "/var/lib/telecodex";
+
+    expect(inboxPath("/workspace", "turn-1")).toBe(path.join("/var/lib/telecodex", "inbox", "turn-1"));
+    expect(outboxPath("/workspace", "turn-1")).toBe(path.join("/var/lib/telecodex", "turns", "turn-1", "out"));
   });
 });
 

@@ -1,3 +1,10 @@
+import { ProxyAgent, setGlobalDispatcher } from "undici";
+
+const telegramHttpsProxy = process.env.TELEGRAM_HTTPS_PROXY || process.env.TELEGRAM_PROXY_URL;
+if (telegramHttpsProxy) {
+  setGlobalDispatcher(new ProxyAgent(telegramHttpsProxy));
+}
+
 import { createBot, registerCommands } from "./bot.js";
 import { checkAuthStatus } from "./codex-auth.js";
 import { findLaunchProfile, formatLaunchProfileBehavior } from "./codex-launch.js";

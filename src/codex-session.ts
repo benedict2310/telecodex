@@ -170,7 +170,24 @@ export class CodexSessionService {
 
     const controller = new AbortController();
     this.abortController = controller;
-    let lastAgentText = "";
+    const lastAgentTextById = new Map<string, string>();
+    let hasEmittedAgentText = false;
+    const computeAgentMessageDelta = (itemId: string, nextText: string): string => {
+      const previousText = lastAgentTextById.get(itemId) ?? "";
+      const delta = computeTextDelta(previousText, nextText);
+      lastAgentTextById.set(itemId, nextText);
+      if (!delta) {
+        return "";
+      }
+
+      if (!previousText && hasEmittedAgentText) {
+        hasEmittedAgentText = true;
+        return prefixAgentMessageSeparator(delta);
+      }
+
+      hasEmittedAgentText = true;
+      return delta;
+    };
 
     // Track cumulative aggregated_output per command item to compute deltas.
     const lastCommandOutput = new Map<string, string>();
@@ -186,12 +203,9 @@ export class CodexSessionService {
           case "item.updated": {
             const item = event.item;
             if (item.type === "agent_message") {
-              const delta = computeTextDelta(lastAgentText, item.text);
+              const delta = computeAgentMessageDelta(item.id, item.text);
               if (delta) {
-                lastAgentText = item.text;
                 callbacks.onTextDelta(delta);
-              } else {
-                lastAgentText = item.text;
               }
             } else if (item.type === "command_execution") {
               if (event.type === "item.started") {
@@ -221,11 +235,10 @@ export class CodexSessionService {
           case "item.completed": {
             const item = event.item;
             if (item.type === "agent_message") {
-              const delta = computeTextDelta(lastAgentText, item.text);
+              const delta = computeAgentMessageDelta(item.id, item.text);
               if (delta) {
                 callbacks.onTextDelta(delta);
               }
-              lastAgentText = item.text;
             } else if (item.type === "command_execution") {
               // Pass any output that arrived only in the completion event (e.g. fast
               // commands that never fired item.updated).
@@ -466,10 +479,9 @@ export class CodexSessionService {
 
   private resetCodexClient(): void {
     this.codex = new Codex({
+      codexPathOverride: process.env.CODEX_PATH_OVERRIDE || undefined,
       apiKey: this.config.codexApiKey,
-      config: {
-        approval_policy: this.currentLaunchProfile.approvalPolicy,
-      },
+      config: buildCodexConfig(this.currentLaunchProfile.approvalPolicy, this.config.codexExecpolicyRules),
       env: buildCodexEnv(this.config.codexApiKey),
     });
   }
@@ -483,11 +495,41 @@ function getLaunchProfile(config: TeleCodexConfig, profileId: string): CodexLaun
   return profile;
 }
 
-function buildCodexEnv(apiKey?: string): Record<string, string> {
+export function buildCodexConfig(
+  approvalPolicy: string,
+  execpolicyRules: string[] = [],
+): Record<string, string | string[] | Record<string, string[]>> {
+  const config: Record<string, string | string[] | Record<string, string[]>> = {
+    approval_policy: approvalPolicy,
+  };
+
+  if (execpolicyRules.length > 0) {
+    config.execpolicy = { user_rules: execpolicyRules };
+  }
+
+  return config;
+}
+
+const SAFE_CODEX_ENV_KEYS = new Set([
+  "CODEX_HOME",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "LOGNAME",
+  "PATH",
+  "SHELL",
+  "TERM",
+  "TMPDIR",
+  "USER",
+]);
+
+const SAFE_CODEX_ENV_PREFIXES = ["LC_"];
+
+export function buildCodexEnv(apiKey?: string): Record<string, string> {
   const env: Record<string, string> = {};
 
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
+    if (value !== undefined && isSafeCodexEnvKey(key)) {
       env[key] = value;
     }
   }
@@ -499,8 +541,16 @@ function buildCodexEnv(apiKey?: string): Record<string, string> {
   return env;
 }
 
+function isSafeCodexEnvKey(key: string): boolean {
+  return SAFE_CODEX_ENV_KEYS.has(key) || SAFE_CODEX_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
 function computeTextDelta(previousText: string, nextText: string): string {
   return nextText.startsWith(previousText) ? nextText.slice(previousText.length) : nextText;
+}
+
+function prefixAgentMessageSeparator(delta: string): string {
+  return /^\s/.test(delta) ? delta : `\n\n${delta}`;
 }
 
 function truncate(text: string, maxLength: number): string {

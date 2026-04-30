@@ -43,6 +43,9 @@ export function renderHelpMessage(): DualText {
       commands: [
         ["/start", "Welcome & status"],
         ["/help", "This reference"],
+        ["/status", "Runtime health summary"],
+        ["/blackbox", "Blackbox / hung-turn status"],
+        ["/approvals", "List pending gate approvals"],
         ["/voice", "Voice transcription status"],
       ],
     },

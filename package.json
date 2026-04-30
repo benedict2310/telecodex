@@ -26,7 +26,8 @@
   "dependencies": {
     "@grammyjs/auto-retry": "^2.0.2",
     "@openai/codex-sdk": "^0.116.0",
-    "grammy": "^1.41.1"
+    "grammy": "^1.41.1",
+    "undici": "^7.25.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.0",

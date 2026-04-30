@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -15,6 +15,13 @@ import {
   type StagedFile,
 } from "./attachments.js";
 import { collectArtifactReport, ensureOutDir, formatArtifactSummary } from "./artifacts.js";
+import { ApprovalGate, formatGateStatusPlain } from "./approval-gate.js";
+import {
+  BlackboxRecorder,
+  formatBlackboxStatusPlain,
+  sanitizeError,
+  summarizePromptInput,
+} from "./blackbox.js";
 import {
   formatSessionLabel,
   renderHelpMessage,
@@ -110,6 +117,11 @@ function paginateKeyboard(items: KeyboardItem[], page: number, prefix: string): 
 export function createBot(config: TeleCodexConfig, registry: SessionRegistry): Bot<Context> {
   const bot = new Bot<Context>(config.telegramBotToken);
   bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 10 }));
+  const blackbox = new BlackboxRecorder(config.stateDir, {
+    enabled: config.blackboxEnabled,
+    hungTurnMs: config.blackboxHungTurnMs,
+  });
+  const approvalGate = new ApprovalGate(config.stateDir);
 
   const contextBusy = new Map<
     TelegramContextKey,
@@ -278,8 +290,28 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   ): Promise<void> => {
     const parsed = parseContextKey(contextKey);
     const messageThreadId = parsed.messageThreadId;
+    const infoAtStart = session.getInfo();
+    const blackboxTurn = blackbox.startTurn({
+      contextKey,
+      chatId,
+      fromId: ctx.from?.id,
+      messageId: ctx.message?.message_id,
+      updateId: ctx.update.update_id,
+      messageThreadId,
+      threadId: infoAtStart.threadId,
+      workspace: infoAtStart.workspace,
+      launchProfileId: infoAtStart.launchProfileId,
+      launchProfileLabel: infoAtStart.launchProfileLabel,
+      launchProfileBehavior: infoAtStart.launchProfileBehavior,
+      sandboxMode: infoAtStart.sandboxMode,
+      approvalPolicy: infoAtStart.approvalPolicy,
+      model: infoAtStart.model,
+      reasoningEffort: infoAtStart.reasoningEffort,
+      input: summarizePromptInput(userInput),
+    });
 
     if (isBusy(contextKey)) {
+      await blackbox.finish(blackboxTurn.turnId, "busy_rejected", { reason: "context_busy" });
       await sendBusyReply(ctx);
       return;
     }
@@ -514,14 +546,34 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         } else {
           await safeReply(ctx, html, { fallbackText: plainText });
         }
+        await blackbox.record(blackboxTurn.turnId, "final_sent", {
+          responseMessageId,
+          outputChars: 0,
+          chunks: 1,
+          emptyResponse: true,
+        });
         return;
       }
 
-      await deliverRenderedChunks(splitMarkdownForTelegram(finalText));
+      const chunks = splitMarkdownForTelegram(finalText);
+      await deliverRenderedChunks(chunks);
+      await blackbox.record(blackboxTurn.turnId, "final_sent", {
+        responseMessageId,
+        outputChars: finalText.length,
+        chunks: chunks.length,
+      });
     };
+
+    let blackboxSawFirstDelta = false;
 
     const callbacks: CodexSessionCallbacks = {
       onTextDelta: (delta: string) => {
+        if (!blackboxSawFirstDelta) {
+          blackboxSawFirstDelta = true;
+          void blackbox.record(blackboxTurn.turnId, "first_delta", { deltaChars: delta.length }).catch((error) => {
+            console.error("Blackbox first_delta write failed", error);
+          });
+        }
         accumulatedText += delta;
         if (!responseMessageId) {
           void ensureResponseMessage()
@@ -537,6 +589,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         scheduleFlush();
       },
       onToolStart: (toolName: string, toolCallId: string) => {
+        void blackbox.record(blackboxTurn.turnId, "tool_start", { toolName, toolCallId }).catch((error) => {
+          console.error("Blackbox tool_start write failed", error);
+        });
         if (toolVerbosity === "summary") {
           toolCounts.set(toolName, (toolCounts.get(toolName) ?? 0) + 1);
           return;
@@ -576,6 +631,15 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         });
       },
       onToolUpdate: (toolCallId: string, partialResult: string) => {
+        if (partialResult) {
+          void blackbox.record(blackboxTurn.turnId, "tool_output", {
+            toolCallId,
+            outputChars: partialResult.length,
+            preview: partialResult.slice(0, 300),
+          }).catch((error) => {
+            console.error("Blackbox tool_output write failed", error);
+          });
+        }
         if (toolVerbosity === "none" || toolVerbosity === "summary") {
           return;
         }
@@ -588,6 +652,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         state.partialResult = appendWithCap(state.partialResult, partialResult, TOOL_OUTPUT_PREVIEW_LIMIT);
       },
       onToolEnd: (toolCallId: string, isError: boolean) => {
+        void blackbox.record(blackboxTurn.turnId, "tool_end", { toolCallId, isError }).catch((error) => {
+          console.error("Blackbox tool_end write failed", error);
+        });
         if (toolVerbosity === "none" || toolVerbosity === "summary") {
           return;
         }
@@ -625,6 +692,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         });
       },
       onTodoUpdate: (items) => {
+        void blackbox.record(blackboxTurn.turnId, "todo_update", { count: items.length }).catch((error) => {
+          console.error("Blackbox todo_update write failed", error);
+        });
         if (toolVerbosity === "none") {
           return;
         }
@@ -656,6 +726,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       },
       onTurnComplete: (usage) => {
         lastTurnUsage = usage;
+        void blackbox.record(blackboxTurn.turnId, "turn_complete", usage).catch((error) => {
+          console.error("Blackbox turn_complete write failed", error);
+        });
       },
       onAgentEnd: () => {
         void finalizeResponse().catch((error) => {
@@ -665,8 +738,13 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     };
 
     try {
+      await blackbox.record(blackboxTurn.turnId, "auth_check");
       const authStatus = await checkAuthStatus(config.codexApiKey);
       if (!authStatus.authenticated) {
+        await blackbox.finish(blackboxTurn.turnId, "auth_failed", {
+          authMethod: authStatus.method,
+          detail: authStatus.detail,
+        });
         await safeReply(
           ctx,
           [
@@ -690,12 +768,20 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
 
       if (!(await ensureActiveThread(ctx, contextKey, session))) {
+        await blackbox.finish(blackboxTurn.turnId, "thread_failed", { reason: "ensureActiveThread returned false" });
         return;
       }
 
+      await blackbox.record(blackboxTurn.turnId, "thread_ready", { threadId: session.getInfo().threadId });
+      await blackbox.record(blackboxTurn.turnId, "codex_start");
       await session.prompt(userInput, callbacks);
       updateSessionMetadata(contextKey, session);
       await finalizeResponse();
+      await blackbox.finish(blackboxTurn.turnId, "done", {
+        responseMessageId,
+        outputChars: accumulatedText.length,
+        threadId: session.getInfo().threadId,
+      });
     } catch (error) {
       stopTyping();
       clearFlushTimer();
@@ -724,6 +810,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       stopTyping();
       clearFlushTimer();
       busyState.processing = false;
+      await cleanupEmptyCodexMarker(session.getCurrentWorkspace());
     }
   };
 
@@ -809,6 +896,104 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   bot.command("help", async (ctx) => {
     const help = renderHelpMessage();
     await safeReply(ctx, help.html, { fallbackText: help.plain });
+  });
+
+  bot.command("status", async (ctx) => {
+    const contextSession = await getContextSession(ctx, { deferThreadStart: true });
+    if (!contextSession) {
+      return;
+    }
+
+    const authStatus = await checkAuthStatus(config.codexApiKey);
+    const info = contextSession.session.getInfo();
+    const uptime = formatProcessUptime(process.uptime());
+    const authLabel = authStatus.authenticated ? "authenticated" : "not authenticated";
+    const blackboxStatus = await blackbox.status();
+    const blackboxLabel = blackboxStatus.ok
+      ? `ok, active=${blackboxStatus.activeCount}`
+      : `HUNG, active=${blackboxStatus.activeCount}, hung=${blackboxStatus.hungCount}`;
+
+    const html = [
+      `<b>TeleCodex status:</b> ${authStatus.authenticated ? "✅" : "⚠️"} ${escapeHTML(authLabel)}`,
+      `<b>Auth method:</b> <code>${escapeHTML(authStatus.method)}</code>`,
+      `<b>Thread ID:</b> <code>${escapeHTML(info.threadId ?? "(not started yet)")}</code>`,
+      `<b>Workspace:</b> <code>${escapeHTML(info.workspace)}</code>`,
+      `<b>Launch:</b> ${escapeHTML(info.launchProfileLabel)} <code>${escapeHTML(info.launchProfileBehavior)}</code>${
+        info.unsafeLaunch ? " ⚠️ unsafe" : ""
+      }`,
+      info.model ? `<b>Model:</b> <code>${escapeHTML(info.model)}</code>` : undefined,
+      info.reasoningEffort ? `<b>Reasoning:</b> <code>${escapeHTML(info.reasoningEffort)}</code>` : undefined,
+      `<b>Process uptime:</b> <code>${escapeHTML(uptime)}</code>`,
+      `<b>Blackbox:</b> <code>${escapeHTML(blackboxLabel)}</code>`,
+      `<b>Gate:</b> <code>${escapeHTML((await approvalGate.status()).pending.length === 0 ? "ok, pending=0" : `pending=${(await approvalGate.status()).pending.length}`)}</code>`,
+      info.sessionTokens ? `<b>Tokens:</b> <code>${escapeHTML(formatSessionTokensPlain(info.sessionTokens))}</code>` : undefined,
+    ]
+      .filter((line): line is string => Boolean(line))
+      .join("\n");
+
+    const plain = [
+      `TeleCodex status: ${authStatus.authenticated ? "✅" : "⚠️"} ${authLabel}`,
+      `Auth method: ${authStatus.method}`,
+      `Thread ID: ${info.threadId ?? "(not started yet)"}`,
+      `Workspace: ${info.workspace}`,
+      `Launch: ${info.launchProfileLabel} (${info.launchProfileBehavior})${info.unsafeLaunch ? " [unsafe]" : ""}`,
+      info.model ? `Model: ${info.model}` : undefined,
+      info.reasoningEffort ? `Reasoning: ${info.reasoningEffort}` : undefined,
+      `Process uptime: ${uptime}`,
+      `Blackbox: ${blackboxLabel}`,
+      `Gate: ${((await approvalGate.status()).pending.length === 0 ? "ok, pending=0" : `pending=${(await approvalGate.status()).pending.length}`)}`,
+      info.sessionTokens ? `Tokens: ${formatSessionTokensPlain(info.sessionTokens)}` : undefined,
+    ]
+      .filter((line): line is string => Boolean(line))
+      .join("\n");
+
+    await safeReply(ctx, html, { fallbackText: plain });
+  });
+
+  bot.command("blackbox", async (ctx) => {
+    const status = await blackbox.status();
+    const plain = formatBlackboxStatusPlain(status);
+    await safeReply(ctx, `<pre>${escapeHTML(plain)}</pre>`, { fallbackText: plain });
+  });
+
+  bot.command("approvals", async (ctx) => {
+    const status = await approvalGate.status();
+    const plain = formatGateStatusPlain(status);
+    await safeReply(ctx, `<pre>${escapeHTML(plain)}</pre>`, { fallbackText: plain });
+  });
+
+  bot.command("approve", async (ctx) => {
+    const id = parseCommandArgument(ctx.message?.text);
+    if (!id) {
+      await safeReply(ctx, escapeHTML("Usage: /approve gate_<id>"), { fallbackText: "Usage: /approve gate_<id>" });
+      return;
+    }
+    try {
+      const record = await approvalGate.approve(id, String(ctx.from?.id ?? "unknown"));
+      await safeReply(ctx, escapeHTML(`Approved: ${record.id} (${record.risk})`), {
+        fallbackText: `Approved: ${record.id} (${record.risk})`,
+      });
+    } catch (error) {
+      const text = `Approve failed: ${friendlyErrorText(error)}`;
+      await safeReply(ctx, escapeHTML(text), { fallbackText: text });
+    }
+  });
+
+  bot.command("deny", async (ctx) => {
+    const id = parseCommandArgument(ctx.message?.text);
+    if (!id) {
+      await safeReply(ctx, escapeHTML("Usage: /deny gate_<id>"), { fallbackText: "Usage: /deny gate_<id>" });
+      return;
+    }
+    try {
+      const record = await approvalGate.deny(id, String(ctx.from?.id ?? "unknown"));
+      await safeReply(ctx, escapeHTML(`Denied: ${record.id} (${record.risk})`), {
+        fallbackText: `Denied: ${record.id} (${record.risk})`,
+      });
+    } catch (error) {
+      const text = `Deny failed: ${friendlyErrorText(error)}`;
+      await safeReply(ctx, escapeHTML(text), { fallbackText: text });
+    }
   });
 
   bot.command("auth", async (ctx) => {
@@ -2118,6 +2303,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         console.error("Failed to deliver artifacts:", artifactError);
       } finally {
         await cleanupInbox(workspace, turnId);
+        await cleanupEmptyCodexMarker(workspace);
         // TODO: prune old outbox turn folders by age or count to avoid unbounded growth
       }
     }
@@ -2135,6 +2321,11 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
   await bot.api.setMyCommands([
     { command: "start", description: "Welcome & status" },
     { command: "help", description: "Command reference" },
+    { command: "status", description: "Runtime health summary" },
+    { command: "blackbox", description: "Blackbox / hung-turn status" },
+    { command: "approvals", description: "List pending gate approvals" },
+    { command: "approve", description: "Approve a gate request" },
+    { command: "deny", description: "Deny a gate request" },
     { command: "new", description: "Start a new thread" },
     { command: "session", description: "Current thread details" },
     { command: "sessions", description: "Browse & switch threads" },
@@ -2167,6 +2358,28 @@ function renderSessionInfoPlain(info: CodexSessionInfo): string {
   ]
     .filter((line): line is string => Boolean(line))
     .join("\n");
+}
+
+function formatProcessUptime(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.floor(totalSeconds));
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainingSeconds = seconds % 60;
+  const parts: string[] = [];
+
+  if (days > 0) {
+    parts.push(`${days}d`);
+  }
+  if (hours > 0 || parts.length > 0) {
+    parts.push(`${hours}h`);
+  }
+  if (minutes > 0 || parts.length > 0) {
+    parts.push(`${minutes}m`);
+  }
+  parts.push(`${remainingSeconds}s`);
+
+  return parts.join(" ");
 }
 
 function renderSessionInfoHTML(info: CodexSessionInfo): string {
@@ -2521,6 +2734,11 @@ function buildStreamingPreview(text: string): string {
   return `${text.slice(0, STREAMING_PREVIEW_LIMIT)}\n\n… streaming (preview truncated)`;
 }
 
+function parseCommandArgument(text: string | undefined): string | undefined {
+  const parts = text?.trim().split(/\s+/) ?? [];
+  return parts[1];
+}
+
 function appendWithCap(base: string, addition: string, cap: number): string {
   const combined = `${base}${addition}`;
   return combined.length <= cap ? combined : combined.slice(-cap);
@@ -2542,6 +2760,18 @@ function trimLine(text: string, maxLength: number): string {
   }
 
   return `${singleLine.slice(0, maxLength - 1)}…`;
+}
+
+async function cleanupEmptyCodexMarker(workspace: string): Promise<void> {
+  const markerPath = path.join(workspace, ".codex");
+  try {
+    const marker = await stat(markerPath);
+    if (marker.isFile() && marker.size === 0) {
+      await unlink(markerPath);
+    }
+  } catch {
+    // Ignore missing marker or cleanup failures.
+  }
 }
 
 function getWorkspaceShortName(workspace: string): string {

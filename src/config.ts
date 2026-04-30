@@ -20,6 +20,7 @@ export interface TeleCodexConfig {
   telegramAllowedUserIds: number[];
   telegramAllowedUserIdSet: Set<number>;
   workspace: string;
+  stateDir: string;
   maxFileSize: number;
   codexApiKey?: string;
   codexModel?: string;
@@ -32,14 +33,18 @@ export interface TeleCodexConfig {
   showTurnTokenUsage: boolean;
   enableTelegramLogin: boolean;
   enableTelegramReactions: boolean;
+  blackboxEnabled: boolean;
+  blackboxHungTurnMs: number;
+  codexExecpolicyRules: string[];
 }
 
 export function loadConfig(): TeleCodexConfig {
-  loadEnvFile(path.resolve(process.cwd(), ".env"));
+  loadEnvFile(resolveEnvFilePath());
 
   const telegramBotToken = requireEnv("TELEGRAM_BOT_TOKEN");
   const telegramAllowedUserIds = parseAllowedUserIds(requireEnv("TELEGRAM_ALLOWED_USER_IDS"));
   const workspace = resolveWorkspace();
+  const stateDir = resolveStateDir(workspace);
   const maxFileSize = parseMaxFileSize(optionalString(process.env.MAX_FILE_SIZE));
   const codexApiKey = optionalString(process.env.CODEX_API_KEY);
   const codexModel = optionalString(process.env.CODEX_MODEL);
@@ -66,12 +71,19 @@ export function loadConfig(): TeleCodexConfig {
     optionalString(process.env.ENABLE_TELEGRAM_REACTIONS),
     false,
   );
+  const blackboxEnabled = parseBooleanEnv(optionalString(process.env.TELECODEX_BLACKBOX_ENABLED), true);
+  const blackboxHungTurnMs = parsePositiveIntegerEnv(
+    optionalString(process.env.TELECODEX_BLACKBOX_HUNG_TURN_MS),
+    15 * 60_000,
+  );
+  const codexExecpolicyRules = parsePathListEnv(optionalString(process.env.CODEX_EXECPOLICY_RULES));
 
   return {
     telegramBotToken,
     telegramAllowedUserIds,
     telegramAllowedUserIdSet: new Set(telegramAllowedUserIds),
     workspace,
+    stateDir,
     maxFileSize,
     codexApiKey,
     codexModel,
@@ -84,6 +96,9 @@ export function loadConfig(): TeleCodexConfig {
     showTurnTokenUsage,
     enableTelegramLogin,
     enableTelegramReactions,
+    blackboxEnabled,
+    blackboxHungTurnMs,
+    codexExecpolicyRules,
   };
 }
 
@@ -92,11 +107,21 @@ export function loadConfig(): TeleCodexConfig {
  * - In Docker: /workspace (the mount point)
  * - Outside Docker: process.cwd()
  */
+function resolveEnvFilePath(): string {
+  const explicitPath = optionalString(process.env.TELECODEX_ENV_FILE);
+  return explicitPath ? path.resolve(explicitPath) : path.resolve(process.cwd(), ".env");
+}
+
 function resolveWorkspace(): string {
   if (isRunningInDocker()) {
     return "/workspace";
   }
   return process.cwd();
+}
+
+function resolveStateDir(workspace: string): string {
+  const explicitPath = optionalString(process.env.TELECODEX_STATE_DIR);
+  return explicitPath ? path.resolve(explicitPath) : path.join(workspace, ".telecodex");
 }
 
 function isRunningInDocker(): boolean {
@@ -150,6 +175,20 @@ function requireEnv(name: string): string {
 function optionalString(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
+}
+
+function parsePositiveIntegerEnv(raw: string | undefined, defaultValue: number): number {
+  if (!raw) {
+    return defaultValue;
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    console.warn(`Invalid positive integer env value: "${raw}". Falling back to ${defaultValue}.`);
+    return defaultValue;
+  }
+
+  return parsed;
 }
 
 function parseAllowedUserIds(raw: string): number[] {
@@ -231,6 +270,18 @@ function parseApprovalPolicy(raw: string | undefined): CodexApprovalPolicy {
   }
 
   return raw;
+}
+
+
+function parsePathListEnv(raw: string | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 }
 
 function parseToolVerbosity(raw: string | undefined): ToolVerbosity {

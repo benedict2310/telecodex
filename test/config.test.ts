@@ -27,6 +27,11 @@ describe("loadConfig", () => {
     delete process.env.MAX_FILE_SIZE;
     delete process.env.ENABLE_TELEGRAM_LOGIN;
     delete process.env.ENABLE_TELEGRAM_REACTIONS;
+    delete process.env.TELECODEX_BLACKBOX_ENABLED;
+    delete process.env.TELECODEX_BLACKBOX_HUNG_TURN_MS;
+    delete process.env.CODEX_EXECPOLICY_RULES;
+    delete process.env.TELECODEX_ENV_FILE;
+    delete process.env.TELECODEX_STATE_DIR;
     delete process.env.container;
   });
 
@@ -67,6 +72,7 @@ describe("loadConfig", () => {
       telegramAllowedUserIds: [123, 456],
       telegramAllowedUserIdSet: new Set([123, 456]),
       workspace: process.cwd(),
+      stateDir: path.join(process.cwd(), ".telecodex"),
       maxFileSize: 20 * 1024 * 1024,
       codexApiKey: "secret-key",
       codexModel: "o3",
@@ -101,6 +107,9 @@ describe("loadConfig", () => {
       showTurnTokenUsage: false,
       enableTelegramLogin: true,
       enableTelegramReactions: false,
+      blackboxEnabled: true,
+      blackboxHungTurnMs: 15 * 60_000,
+      codexExecpolicyRules: [],
     });
   });
 
@@ -144,7 +153,33 @@ describe("loadConfig", () => {
     expect(config.showTurnTokenUsage).toBe(false);
     expect(config.enableTelegramLogin).toBe(true);
     expect(config.enableTelegramReactions).toBe(false);
+    expect(config.blackboxEnabled).toBe(true);
+    expect(config.blackboxHungTurnMs).toBe(15 * 60_000);
+    expect(config.codexExecpolicyRules).toEqual([]);
     expect(config.workspace).toBe(process.cwd());
+    expect(config.stateDir).toBe(path.join(process.cwd(), ".telecodex"));
+  });
+
+  it("parses blackbox settings", () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token";
+    process.env.TELEGRAM_ALLOWED_USER_IDS = "123";
+    process.env.TELECODEX_BLACKBOX_ENABLED = "false";
+    process.env.TELECODEX_BLACKBOX_HUNG_TURN_MS = "12345";
+
+    const config = loadConfig();
+
+    expect(config.blackboxEnabled).toBe(false);
+    expect(config.blackboxHungTurnMs).toBe(12345);
+  });
+
+  it("parses execpolicy rule paths", () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token";
+    process.env.TELEGRAM_ALLOWED_USER_IDS = "123";
+    process.env.CODEX_EXECPOLICY_RULES = "/etc/telecodex/a.rules, /etc/telecodex/b.rules";
+
+    const config = loadConfig();
+
+    expect(config.codexExecpolicyRules).toEqual(["/etc/telecodex/a.rules", "/etc/telecodex/b.rules"]);
   });
 
   it("throws when a user id is invalid", () => {
@@ -213,6 +248,20 @@ describe("loadConfig", () => {
     expect(process.env.EXTRA_MULTILINE).toBe("hello\nworld");
   });
 
+  it("supports explicit env file and state directory", () => {
+    const envFile = path.join(tempDir, "telecodex.env");
+    const stateDir = path.join(tempDir, "state");
+    writeFileSync(envFile, ["TELEGRAM_BOT_TOKEN=from-explicit", "TELEGRAM_ALLOWED_USER_IDS=789"].join("\n"));
+    process.env.TELECODEX_ENV_FILE = envFile;
+    process.env.TELECODEX_STATE_DIR = stateDir;
+
+    const config = loadConfig();
+
+    expect(config.telegramBotToken).toBe("from-explicit");
+    expect(config.telegramAllowedUserIds).toEqual([789]);
+    expect(config.stateDir).toBe(stateDir);
+  });
+
   it("resolves workspace to /workspace when running in Docker", () => {
     process.env.TELEGRAM_BOT_TOKEN = "bot-token";
     process.env.TELEGRAM_ALLOWED_USER_IDS = "123";
@@ -221,6 +270,7 @@ describe("loadConfig", () => {
     const config = loadConfig();
 
     expect(config.workspace).toBe("/workspace");
+    expect(config.stateDir).toBe(path.join("/workspace", ".telecodex"));
   });
 
   it("parses MAX_FILE_SIZE when configured", () => {
@@ -277,6 +327,9 @@ describe("loadConfig", () => {
     }
 
     delete process.env.ENABLE_TELEGRAM_REACTIONS;
+    delete process.env.TELECODEX_BLACKBOX_ENABLED;
+    delete process.env.TELECODEX_BLACKBOX_HUNG_TURN_MS;
+    delete process.env.CODEX_EXECPOLICY_RULES;
     const config = loadConfig();
     expect(config.enableTelegramReactions).toBe(false);
   });

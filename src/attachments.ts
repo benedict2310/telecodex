@@ -30,11 +30,16 @@ export function sanitizeFilename(name: string): string {
 }
 
 export function inboxPath(workspace: string, turnId: string): string {
-  return path.join(workspace, ".telecodex", "inbox", turnId);
+  return path.join(resolveStateDir(workspace), "inbox", turnId);
 }
 
 export function outboxPath(workspace: string, turnId: string): string {
-  return path.join(workspace, ".telecodex", "turns", turnId, "out");
+  return path.join(resolveStateDir(workspace), "turns", turnId, "out");
+}
+
+function resolveStateDir(workspace: string): string {
+  const explicitPath = process.env.TELECODEX_STATE_DIR?.trim();
+  return explicitPath ? path.resolve(explicitPath) : path.join(workspace, ".telecodex");
 }
 
 export async function stageFile(
