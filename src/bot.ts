@@ -956,10 +956,31 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     await safeReply(ctx, `<pre>${escapeHTML(plain)}</pre>`, { fallbackText: plain });
   });
 
-  bot.command("approvals", async (ctx) => {
+  const renderApprovals = async (): Promise<{ html: string; plain: string; keyboard?: InlineKeyboard }> => {
     const status = await approvalGate.status();
     const plain = formatGateStatusPlain(status);
-    await safeReply(ctx, `<pre>${escapeHTML(plain)}</pre>`, { fallbackText: plain });
+    const keyboard = new InlineKeyboard();
+
+    status.pending.slice(0, 8).forEach((record, index) => {
+      if (index > 0) keyboard.row();
+      keyboard
+        .text(`Approve ${record.id}`, `gateapprove:${record.id}`)
+        .text(`Deny ${record.id}`, `gatedeny:${record.id}`);
+    });
+
+    return {
+      html: `<pre>${escapeHTML(plain)}</pre>`,
+      plain,
+      keyboard: status.pending.length > 0 ? keyboard : undefined,
+    };
+  };
+
+  bot.command("approvals", async (ctx) => {
+    const rendered = await renderApprovals();
+    await safeReply(ctx, rendered.html, {
+      fallbackText: rendered.plain,
+      replyMarkup: rendered.keyboard,
+    });
   });
 
   bot.command("approve", async (ctx) => {
@@ -1660,6 +1681,38 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   );
   handlePageCallback(/^model_page_(\d+)$/, "model", pendingModelButtons, "Expired, run /model again");
   handlePageCallback(/^effort_page_(\d+)$/, "effort", pendingEffortButtons, "Expired, run /effort again");
+
+  bot.callbackQuery(/^gate(approve|deny):(gate_[a-zA-Z0-9_.-]+)$/, async (ctx) => {
+    const chatId = ctx.chat?.id;
+    const messageId = ctx.callbackQuery.message?.message_id;
+    const action = ctx.match?.[1];
+    const requestId = ctx.match?.[2];
+    if (!chatId || !messageId || !action || !requestId) {
+      await ctx.answerCallbackQuery();
+      return;
+    }
+
+    try {
+      const actor = String(ctx.from?.id ?? "unknown");
+      const record =
+        action === "approve"
+          ? await approvalGate.approve(requestId, actor)
+          : await approvalGate.deny(requestId, actor);
+      await ctx.answerCallbackQuery({ text: `${action === "approve" ? "Approved" : "Denied"}: ${record.id}` });
+      const rendered = await renderApprovals();
+      const resultLine = action === "approve" ? `Approved: ${record.id}` : `Denied: ${record.id}`;
+      await safeEditMessage(bot, chatId, messageId, `${escapeHTML(resultLine)}
+
+${rendered.html}`, {
+        fallbackText: `${resultLine}
+
+${rendered.plain}`,
+        replyMarkup: rendered.keyboard,
+      });
+    } catch (error) {
+      await ctx.answerCallbackQuery({ text: friendlyErrorText(error), show_alert: true });
+    }
+  });
 
   bot.callbackQuery(/^codex_abort:(.+)$/, async (ctx) => {
     const contextKey = ctx.match?.[1];
