@@ -23,6 +23,7 @@ export interface TeleCodexConfig {
   maxFileSize: number;
   codexApiKey?: string;
   codexModel?: string;
+  codexPathOverride?: string;
   codexSandboxMode: CodexSandboxMode;
   codexApprovalPolicy: CodexApprovalPolicy;
   launchProfiles: CodexLaunchProfile[];
@@ -43,6 +44,7 @@ export function loadConfig(): TeleCodexConfig {
   const maxFileSize = parseMaxFileSize(optionalString(process.env.MAX_FILE_SIZE));
   const codexApiKey = optionalString(process.env.CODEX_API_KEY);
   const codexModel = optionalString(process.env.CODEX_MODEL);
+  const codexPathOverride = optionalString(process.env.CODEX_PATH_OVERRIDE);
   const codexSandboxMode = parseSandboxMode(optionalString(process.env.CODEX_SANDBOX_MODE));
   const codexApprovalPolicy = parseApprovalPolicy(optionalString(process.env.CODEX_APPROVAL_POLICY));
   const enableUnsafeLaunchProfiles = parseBooleanEnv(
@@ -75,6 +77,7 @@ export function loadConfig(): TeleCodexConfig {
     maxFileSize,
     codexApiKey,
     codexModel,
+    codexPathOverride,
     codexSandboxMode,
     codexApprovalPolicy,
     launchProfiles,

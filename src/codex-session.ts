@@ -466,6 +466,7 @@ export class CodexSessionService {
 
   private resetCodexClient(): void {
     this.codex = new Codex({
+      codexPathOverride: this.config.codexPathOverride,
       apiKey: this.config.codexApiKey,
       config: {
         approval_policy: this.currentLaunchProfile.approvalPolicy,

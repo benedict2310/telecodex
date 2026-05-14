@@ -17,6 +17,7 @@ describe("loadConfig", () => {
     delete process.env.TELEGRAM_ALLOWED_USER_IDS;
     delete process.env.CODEX_API_KEY;
     delete process.env.CODEX_MODEL;
+    delete process.env.CODEX_PATH_OVERRIDE;
     delete process.env.CODEX_SANDBOX_MODE;
     delete process.env.CODEX_APPROVAL_POLICY;
     delete process.env.CODEX_LAUNCH_PROFILES_JSON;
@@ -56,6 +57,7 @@ describe("loadConfig", () => {
     process.env.TELEGRAM_ALLOWED_USER_IDS = "123,456";
     process.env.CODEX_API_KEY = "secret-key";
     process.env.CODEX_MODEL = "o3";
+    process.env.CODEX_PATH_OVERRIDE = "/usr/local/bin/codex";
     process.env.CODEX_SANDBOX_MODE = "danger-full-access";
     process.env.CODEX_APPROVAL_POLICY = "on-request";
     process.env.TOOL_VERBOSITY = "all";
@@ -70,6 +72,7 @@ describe("loadConfig", () => {
       maxFileSize: 20 * 1024 * 1024,
       codexApiKey: "secret-key",
       codexModel: "o3",
+      codexPathOverride: "/usr/local/bin/codex",
       codexSandboxMode: "danger-full-access",
       codexApprovalPolicy: "on-request",
       launchProfiles: [
@@ -112,6 +115,7 @@ describe("loadConfig", () => {
 
     expect(config.codexApiKey).toBeUndefined();
     expect(config.codexModel).toBeUndefined();
+    expect(config.codexPathOverride).toBeUndefined();
     expect(config.maxFileSize).toBe(20 * 1024 * 1024);
     expect(config.codexSandboxMode).toBe("workspace-write");
     expect(config.codexApprovalPolicy).toBe("never");
@@ -172,6 +176,7 @@ describe("loadConfig", () => {
         "TELEGRAM_ALLOWED_USER_IDS=123,456",
         "CODEX_API_KEY='from-dotenv'",
         'CODEX_MODEL="gpt-4.1"',
+        "CODEX_PATH_OVERRIDE=/usr/local/bin/codex",
         "CODEX_SANDBOX_MODE=read-only",
         "CODEX_APPROVAL_POLICY=on-failure",
         'EXTRA_MULTILINE="hello\\nworld"',
@@ -185,6 +190,7 @@ describe("loadConfig", () => {
     expect(config.telegramAllowedUserIds).toEqual([123, 456]);
     expect(config.codexApiKey).toBe("from-dotenv");
     expect(config.codexModel).toBe("gpt-4.1");
+    expect(config.codexPathOverride).toBe("/usr/local/bin/codex");
     expect(config.codexSandboxMode).toBe("read-only");
     expect(config.codexApprovalPolicy).toBe("on-failure");
     expect(config.launchProfiles).toEqual([
