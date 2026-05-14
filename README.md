@@ -263,3 +263,38 @@ That playbook covers:
 - `/login` and `/logout` can be disabled by setting `ENABLE_TELEGRAM_LOGIN=false`
 - Files uploaded via Telegram are sanitized (name, size, type) before staging in the workspace
 - All Markdown output is sanitized before being sent as Telegram HTML
+
+
+## Troubleshooting
+
+### ❌ "Missing environment variable: OMLX_API_KEY"
+
+TeleCodex passes your environment through to the Codex CLI subprocess. If you use a custom provider in `~/.codex/config.toml` that specifies an `env_key`:
+
+```toml
+[model_providers.omlx]
+name = "oMLX"
+base_url = "http://127.0.0.1:8989/v1"
+env_key = "OMLX_API_KEY"
+```
+
+You need to set that variable in your `.env` too:
+
+```env
+OMLX_API_KEY=apiapi
+```
+
+If your provider doesn't require authentication, `not-needed-localhost` usually works.
+
+### ❌ "Failed to spawn Codex CLI: EACCES" (macOS Gatekeeper)
+
+**Cause:** The SDK-bundled codex binary at `node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/` gets silently quarantined and deleted by macOS Gatekeeper, with no UI prompt in System Settings.
+
+**Solution — use a local binary instead:**
+
+1. Set `CODEX_PATH` in your `.env` to point to your already-installed codex:
+   ```env
+   CODEX_PATH=/opt/homebrew/bin/codex
+   ```
+
+2. Restart TeleCodex. The SDK will use your local binary, bypassing Gatekeeper entirely.
