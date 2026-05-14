@@ -248,6 +248,18 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
   };
 
+  const startPromptTask = (description: string, ctx: Context, task: () => Promise<void>): void => {
+    void (async () => {
+      try {
+        await task();
+        await setReaction(ctx, "👍");
+      } catch (error) {
+        await clearReaction(ctx);
+        console.error(`${description} failed:`, formatError(error));
+      }
+    })();
+  };
+
   const ensureActiveThread = async (
     ctx: Context,
     contextKey: TelegramContextKey,
@@ -1067,12 +1079,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, cached);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    }
+    startPromptTask("retry", ctx, () => handleUserPrompt(ctx, contextKey, chatId, session, cached));
   });
 
   bot.command("session", async (ctx) => {
@@ -1479,18 +1486,19 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   bot.callbackQuery(/^codex_abort:(.+)$/, async (ctx) => {
     const contextKey = ctx.match?.[1];
     if (!contextKey) {
-      await ctx.answerCallbackQuery();
+      await ctx.answerCallbackQuery().catch(() => {});
       return;
     }
 
     const session = registry.get(contextKey);
     if (!session) {
-      await ctx.answerCallbackQuery({ text: "Nothing to abort" });
+      await ctx.answerCallbackQuery({ text: "Nothing to abort" }).catch(() => {});
       return;
     }
 
-    await ctx.answerCallbackQuery({ text: "Aborting..." });
+    const wasProcessing = session.isProcessing();
     await session.abort();
+    await ctx.answerCallbackQuery({ text: wasProcessing ? "Aborting..." : "Nothing to abort" }).catch(() => {});
   });
 
   bot.callbackQuery(/^sess_(\d+)$/, async (ctx) => {
@@ -1887,12 +1895,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     const { contextKey, session } = contextSession;
     lastPromptInput.set(contextKey, userText);
     await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, ctx.chat.id, session, userText);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    }
+    startPromptTask("text prompt", ctx, () => handleUserPrompt(ctx, contextKey, ctx.chat.id, session, userText));
   });
 
   bot.on(["message:voice", "message:audio"], async (ctx) => {
@@ -1956,12 +1959,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     lastPromptInput.set(contextKey, transcript);
     await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, transcript);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    }
+    startPromptTask("voice prompt", ctx, () => handleUserPrompt(ctx, contextKey, chatId, session, transcript));
   });
 
   bot.on("message:photo", async (ctx) => {
@@ -2009,14 +2007,13 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       lastPromptInput.set(contextKey, caption);
     }
     await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    } finally {
-      await unlink(tempFilePath).catch(() => {});
-    }
+    startPromptTask("photo prompt", ctx, async () => {
+      try {
+        await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
+      } finally {
+        await unlink(tempFilePath).catch(() => {});
+      }
+    });
   });
 
   bot.on("message:document", async (ctx) => {
@@ -2106,21 +2103,20 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    } finally {
+    startPromptTask("document prompt", ctx, async () => {
       try {
-        await deliverArtifacts(ctx, chatId, outDir, parseContextKey(contextKey).messageThreadId);
-      } catch (artifactError) {
-        console.error("Failed to deliver artifacts:", artifactError);
+        await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
       } finally {
-        await cleanupInbox(workspace, turnId);
-        // TODO: prune old outbox turn folders by age or count to avoid unbounded growth
+        try {
+          await deliverArtifacts(ctx, chatId, outDir, parseContextKey(contextKey).messageThreadId);
+        } catch (artifactError) {
+          console.error("Failed to deliver artifacts:", artifactError);
+        } finally {
+          await cleanupInbox(workspace, turnId);
+          // TODO: prune old outbox turn folders by age or count to avoid unbounded growth
+        }
       }
-    }
+    });
   });
 
   bot.catch((error) => {
