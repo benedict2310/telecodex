@@ -14,6 +14,7 @@ TeleCodex is a Telegram bridge for the OpenAI Codex CLI SDK. It keeps a Codex th
 - **Session browser** — `/sessions` lists recent threads from `~/.codex`, grouped by workspace; tap to switch
 - **Telegram login** — `/login` authenticates against the Codex CLI via device auth flow, no terminal needed
 - **Launch profiles** — `/launch_profiles` selects the sandbox + approval mode for new or reattached threads in the current Telegram context (`/launch` remains an alias)
+- **Maintenance triage** — `/repair` wraps a problem description in a maintenance-focused prompt (`/maintenance` remains an alias)
 - **Model picker** — `/model` shows available models and lets you switch for new threads
 - **Reasoning effort** — `/effort` lets you dial from `minimal` to `xhigh` for new threads
 - **Optional message reactions** — 👀 while processing, 👍 on success when enabled; silently degrades in chats without reaction support
@@ -83,6 +84,7 @@ TeleCodex is a Telegram bridge for the OpenAI Codex CLI SDK. It keeps a Codex th
 | `/retry` | Resend the last prompt |
 | `/abort` | Cancel the current turn |
 | `/launch_profiles` | Select launch profile for new or reattached threads (`/launch` alias kept) |
+| `/repair` | Run maintenance triage for a problem description (`/maintenance` alias) |
 | `/model` | View and change the model |
 | `/effort` | Set reasoning effort: `minimal` · `low` · `medium` · `high` · `xhigh` |
 | `/auth` | Check authentication status |
@@ -128,6 +130,12 @@ Per-turn token usage is hidden by default. Set `SHOW_TURN_TOKEN_USAGE=true` if y
 - `/launch_profiles` changes only future thread creation or reattachment in the current chat/topic context; it does not mutate an already active thread in place
 - Extra `danger-full-access` profiles are blocked unless `ENABLE_UNSAFE_LAUNCH_PROFILES=true`
 - Selecting a `danger-full-access` profile from Telegram requires an explicit confirmation step
+### Maintenance triage
+
+- `/repair <problem>` feeds your issue into a maintenance-focused prompt that tells Codex to inspect logs, review code, implement the smallest safe fix, and verify it
+- `/maintenance` is kept as an alias for the same flow
+- The command keeps the current launch profile and session state; it only changes the prompt shape
+- The prompt includes subsystem-specific memory hints so Codex can jump straight to the relevant notes instead of rediscovering them
 
 ## Multi-Session Architecture
 

@@ -34,6 +34,7 @@ import {
   formatLaunchProfileLabel,
 } from "./codex-launch.js";
 import { getThread } from "./codex-state.js";
+import { buildMaintenancePrompt } from "./maintenance-agent.js";
 import type { TeleCodexConfig, ToolVerbosity } from "./config.js";
 import { contextKeyFromCtx, isTopicContextKey, parseContextKey, type TelegramContextKey } from "./context-key.js";
 import { friendlyErrorText } from "./error-messages.js";
@@ -113,7 +114,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
   const contextBusy = new Map<
     TelegramContextKey,
-    { processing: boolean; switching: boolean; transcribing: boolean }
+    { processing: boolean; switching: boolean; transcribing: boolean; promptRunId?: string }
   >();
   const pendingSessionPicks = new Map<TelegramContextKey, string[]>();
   const pendingWorkspacePicks = new Map<TelegramContextKey, string[]>();
@@ -136,7 +137,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
   const getBusyState = (
     contextKey: TelegramContextKey,
-  ): { processing: boolean; switching: boolean; transcribing: boolean } => {
+  ): { processing: boolean; switching: boolean; transcribing: boolean; promptRunId?: string } => {
     let state = contextBusy.get(contextKey);
     if (!state) {
       state = { processing: false, switching: false, transcribing: false };
@@ -285,7 +286,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     const busyState = getBusyState(contextKey);
+    const promptRunId = randomUUID();
     busyState.processing = true;
+    busyState.promptRunId = promptRunId;
 
     const abortKeyboard = new InlineKeyboard().text("⏹ Abort", `codex_abort:${contextKey}`);
     const toolVerbosity: ToolVerbosity = config.toolVerbosity;
@@ -723,8 +726,33 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     } finally {
       stopTyping();
       clearFlushTimer();
-      busyState.processing = false;
+      if (busyState.promptRunId === promptRunId) {
+        busyState.processing = false;
+        busyState.promptRunId = undefined;
+      }
     }
+  };
+
+  const runPromptInBackground = (
+    ctx: Context,
+    contextKey: TelegramContextKey,
+    chatId: TelegramChatId,
+    session: CodexSessionService,
+    userInput: CodexPromptInput,
+    onSettled?: () => Promise<void>,
+  ): void => {
+    void setReaction(ctx, "👀");
+    void handleUserPrompt(ctx, contextKey, chatId, session, userInput)
+      .then(() => setReaction(ctx, "👍"))
+      .catch(() => clearReaction(ctx))
+      .finally(async () => {
+        if (onSettled) {
+          await onSettled();
+        }
+      })
+      .catch((error) => {
+        console.error("Failed to finish background prompt cleanup", error);
+      });
   };
 
   const deliverArtifacts = async (
@@ -984,10 +1012,16 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const { contextKey, session } = contextSession;
     if (isBusy(contextKey)) {
-      await safeReply(ctx, escapeHTML("Cannot create a new thread while a prompt is running."), {
-        fallbackText: "Cannot create a new thread while a prompt is running.",
+      await session.abort();
+      session.dispose();
+      const busyState = getBusyState(contextKey);
+      busyState.processing = false;
+      busyState.switching = false;
+      busyState.transcribing = false;
+      busyState.promptRunId = undefined;
+      await safeReply(ctx, escapeHTML("Stopped the current operation. Starting a new thread..."), {
+        fallbackText: "Stopped the current operation. Starting a new thread...",
       });
-      return;
     }
 
     const workspaces = session.listWorkspaces();
@@ -1066,13 +1100,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, cached);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    }
+    runPromptInBackground(ctx, contextKey, chatId, session, cached);
   });
 
   bot.command("session", async (ctx) => {
@@ -1154,7 +1182,43 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     });
   };
 
+  const handleMaintenanceRequest = async (ctx: Context): Promise<void> => {
+    const contextSession = await getContextSession(ctx);
+    if (!contextSession) {
+      return;
+    }
+
+    const { contextKey, session } = contextSession;
+    if (isBusy(contextKey)) {
+      await sendBusyReply(ctx);
+      return;
+    }
+
+    const chatId = ctx.chat?.id;
+    if (!chatId) {
+      return;
+    }
+
+    const rawText = ctx.message?.text?.trim() ?? "";
+    const problemText = rawText.replace(/^\/(?:repair|maintenance)(?:@\w+)?\s*/i, "").trim();
+    if (!problemText) {
+      await safeReply(
+        ctx,
+        escapeHTML("Send /repair <problem> to start a maintenance triage run. Example: /repair qBittorrent slowed down after a Gluetun restart."),
+        {
+          fallbackText: "Send /repair <problem> to start a maintenance triage run. Example: /repair qBittorrent slowed down after a Gluetun restart.",
+        },
+      );
+      return;
+    }
+
+    const maintenancePrompt = buildMaintenancePrompt(problemText);
+    lastPromptInput.set(contextKey, maintenancePrompt);
+    runPromptInBackground(ctx, contextKey, chatId, session, maintenancePrompt);
+  };
+
   bot.command(["launch", "launch_profiles"], openLaunchProfilesPicker);
+  bot.command(["repair", "maintenance"], handleMaintenanceRequest);
   bot.hears(/^\/launch-profiles(?:@\w+)?$/i, openLaunchProfilesPicker);
 
   bot.command("handback", async (ctx) => {
@@ -1886,13 +1950,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const { contextKey, session } = contextSession;
     lastPromptInput.set(contextKey, userText);
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, ctx.chat.id, session, userText);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    }
+    runPromptInBackground(ctx, contextKey, ctx.chat.id, session, userText);
   });
 
   bot.on(["message:voice", "message:audio"], async (ctx) => {
@@ -1955,13 +2013,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     lastPromptInput.set(contextKey, transcript);
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, transcript);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    }
+    runPromptInBackground(ctx, contextKey, chatId, session, transcript);
   });
 
   bot.on("message:photo", async (ctx) => {
@@ -2008,15 +2060,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       promptInput.text = caption;
       lastPromptInput.set(contextKey, caption);
     }
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    } finally {
+    runPromptInBackground(ctx, contextKey, chatId, session, promptInput, async () => {
       await unlink(tempFilePath).catch(() => {});
-    }
+    });
   });
 
   bot.on("message:document", async (ctx) => {
@@ -2105,13 +2151,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       lastPromptInput.set(contextKey, caption);
     }
 
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    } finally {
+    runPromptInBackground(ctx, contextKey, chatId, session, promptInput, async () => {
       try {
         await deliverArtifacts(ctx, chatId, outDir, parseContextKey(contextKey).messageThreadId);
       } catch (artifactError) {
@@ -2120,7 +2160,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         await cleanupInbox(workspace, turnId);
         // TODO: prune old outbox turn folders by age or count to avoid unbounded growth
       }
-    }
+    });
   });
 
   bot.catch((error) => {
@@ -2141,6 +2181,7 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
     { command: "retry", description: "Resend the last prompt" },
     { command: "abort", description: "Cancel current operation" },
     { command: "launch_profiles", description: "Select launch profile" },
+    { command: "repair", description: "Run maintenance triage" },
     { command: "model", description: "View & change model" },
     { command: "effort", description: "Set reasoning effort" },
     { command: "auth", description: "Check auth status" },

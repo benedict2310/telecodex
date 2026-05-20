@@ -391,6 +391,23 @@ describe("loadConfig", () => {
     ]);
   });
 
+  it("uses full-access as the default only when explicitly selected", () => {
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token";
+    process.env.TELEGRAM_ALLOWED_USER_IDS = "123";
+    process.env.ENABLE_UNSAFE_LAUNCH_PROFILES = "true";
+    process.env.CODEX_DEFAULT_LAUNCH_PROFILE = "full-access";
+
+    const config = loadConfig();
+
+    expect(config.enableUnsafeLaunchProfiles).toBe(true);
+    expect(config.defaultLaunchProfileId).toBe("full-access");
+    const fullAccessProfile = config.launchProfiles.find((p) => p.id === "full-access");
+    expect(fullAccessProfile).toBeDefined();
+    expect(fullAccessProfile?.sandboxMode).toBe("danger-full-access");
+    expect(fullAccessProfile?.approvalPolicy).toBe("never");
+    expect(fullAccessProfile?.unsafe).toBe(true);
+  });
+
   it("throws when CODEX_DEFAULT_LAUNCH_PROFILE is unknown", () => {
     process.env.TELEGRAM_BOT_TOKEN = "bot-token";
     process.env.TELEGRAM_ALLOWED_USER_IDS = "123";
