@@ -66,6 +66,30 @@ describe("codex-auth", () => {
       expect(status.detail).toContain("user@example.com");
     });
 
+    it("does not pass unrelated host secrets to CLI auth checks", async () => {
+      const previous = {
+        OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+        SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+        TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
+      };
+
+      try {
+        process.env.OPENAI_API_KEY = "openai-key";
+        process.env.SSH_AUTH_SOCK = "/tmp/agent.sock";
+        process.env.TELEGRAM_BOT_TOKEN = "telegram-token";
+        mockExecSuccess("Logged in");
+
+        await checkAuthStatus();
+
+        const options = mockExecFile.mock.calls[0]?.[2] as { env?: Record<string, string> } | undefined;
+        expect(options?.env).not.toHaveProperty("OPENAI_API_KEY");
+        expect(options?.env).not.toHaveProperty("SSH_AUTH_SOCK");
+        expect(options?.env).not.toHaveProperty("TELEGRAM_BOT_TOKEN");
+      } finally {
+        restoreEnv(previous);
+      }
+    });
+
     it("reports unauthenticated when CLI auth fails", async () => {
       mockExecFailure("Not logged in");
 
@@ -195,3 +219,13 @@ describe("codex-auth", () => {
     });
   });
 });
+
+function restoreEnv(values: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+}

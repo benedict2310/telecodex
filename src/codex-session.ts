@@ -18,6 +18,7 @@ import {
   type CodexModelRecord,
   type CodexThreadRecord,
 } from "./codex-state.js";
+import { buildCodexEnv } from "./codex-env.js";
 import {
   findLaunchProfile,
   formatLaunchProfileBehavior,
@@ -282,6 +283,11 @@ export class CodexSessionService {
             break;
         }
       }
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw createAbortError(error);
+      }
+      throw error;
     } finally {
       if (this.abortController === controller) {
         this.abortController = null;
@@ -483,24 +489,14 @@ function getLaunchProfile(config: TeleCodexConfig, profileId: string): CodexLaun
   return profile;
 }
 
-function buildCodexEnv(apiKey?: string): Record<string, string> {
-  const env: Record<string, string> = {};
-
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
-      env[key] = value;
-    }
-  }
-
-  if (apiKey) {
-    env.CODEX_API_KEY = apiKey;
-  }
-
-  return env;
-}
-
 function computeTextDelta(previousText: string, nextText: string): string {
   return nextText.startsWith(previousText) ? nextText.slice(previousText.length) : nextText;
+}
+
+function createAbortError(cause: unknown): Error {
+  const error = new Error("The operation was aborted", { cause });
+  error.name = "AbortError";
+  return error;
 }
 
 function truncate(text: string, maxLength: number): string {

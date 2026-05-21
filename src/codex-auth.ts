@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 
+import { buildCodexEnv } from "./codex-env.js";
+
 export interface AuthStatus {
   authenticated: boolean;
   method: "api-key" | "cli" | "none";
@@ -116,7 +118,7 @@ function runCodexCommand(args: string[]): Promise<{ stdout: string; stderr: stri
       args,
       {
         timeout: COMMAND_TIMEOUT_MS,
-        env: { ...process.env },
+        env: buildCodexEnv(),
         maxBuffer: 1024 * 1024,
       },
       (error, stdout, stderr) => {
