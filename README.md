@@ -260,6 +260,7 @@ That playbook covers:
 - Default approval policy is `never` — suited for headless/automated use
 - `/launch_profiles` only selects from validated configured profiles; Telegram users cannot submit arbitrary sandbox or approval values
 - `CODEX_API_KEY` (agent auth) and `OPENAI_API_KEY` (voice transcription) are separate credentials
+- Codex sessions receive a minimal allowlisted environment plus `CODEX_API_KEY`; Telegram tokens and unrelated host secrets are not forwarded
 - `/login` and `/logout` can be disabled by setting `ENABLE_TELEGRAM_LOGIN=false`
 - Files uploaded via Telegram are sanitized (name, size, type) before staging in the workspace
 - All Markdown output is sanitized before being sent as Telegram HTML

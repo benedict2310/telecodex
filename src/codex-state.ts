@@ -56,6 +56,7 @@ const BetterSqlite3 = (
   (betterSqlite3Module as { default?: DatabaseCtor } | null)?.default ??
   (betterSqlite3Module as DatabaseCtor | null)
 ) as DatabaseCtor | null;
+const ACTIVE_THREAD_PREDICATE = "(archived = 0 OR archived IS NULL)";
 
 export function findLatestDatabase(): string | null {
   const codexDir = getCodexDir();
@@ -86,7 +87,7 @@ export function listThreads(limit = 20): CodexThreadRecord[] {
     const query = db.prepare(`
       SELECT id, title, cwd, model, created_at, updated_at, first_user_message
       FROM threads
-      WHERE (archived = 0 OR archived IS NULL)
+      WHERE ${ACTIVE_THREAD_PREDICATE}
       ORDER BY updated_at DESC
       LIMIT ?
     `);
@@ -102,7 +103,7 @@ export function getThread(id: string): CodexThreadRecord | null {
       const query = db.prepare(`
         SELECT id, title, cwd, model, created_at, updated_at, first_user_message
         FROM threads
-        WHERE archived = 0 AND id = ?
+        WHERE ${ACTIVE_THREAD_PREDICATE} AND id = ?
         LIMIT 1
       `);
 
@@ -118,7 +119,7 @@ export function listWorkspaces(): string[] {
       const query = db.prepare(`
         SELECT DISTINCT cwd
         FROM threads
-        WHERE (archived = 0 OR archived IS NULL) AND cwd IS NOT NULL AND cwd != ''
+        WHERE ${ACTIVE_THREAD_PREDICATE} AND cwd IS NOT NULL AND cwd != ''
         ORDER BY cwd ASC
       `);
 

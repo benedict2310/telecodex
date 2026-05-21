@@ -9,7 +9,7 @@ type ThreadFixture = {
   created_at: number;
   updated_at: number;
   first_user_message: string;
-  archived?: number;
+  archived?: number | null;
 };
 
 type LoadOptions = {
@@ -121,7 +121,7 @@ function runAllQuery(sql: string, threads: ThreadFixture[], args: unknown[]) {
 }
 
 function runGetQuery(sql: string, threads: ThreadFixture[], args: unknown[]) {
-  if (sql.includes("WHERE archived = 0 AND id = ?")) {
+  if (sql.includes("FROM threads") && sql.includes("id = ?")) {
     const id = String(args[0] ?? "");
     return threads.find((thread) => thread.archived !== 1 && thread.id === id);
   }
@@ -292,6 +292,27 @@ describe("codex-state", () => {
     const state = await loadCodexState({ files: ["state_main.sqlite"], threads: [] });
 
     expect(state.getThread("missing")).toBeNull();
+  });
+
+  it("getThread treats archived NULL the same way listThreads does", async () => {
+    const state = await loadCodexState({
+      files: ["state_main.sqlite"],
+      threads: [
+        {
+          id: "thread-null-archived",
+          title: "Listed thread",
+          cwd: "/workspace",
+          model: "o3",
+          created_at: 1,
+          updated_at: 2,
+          first_user_message: "hello",
+          archived: null,
+        },
+      ],
+    });
+
+    expect(state.listThreads()).toHaveLength(1);
+    expect(state.getThread("thread-null-archived")?.id).toBe("thread-null-archived");
   });
 
   it("returns empty results gracefully when opening the database fails", async () => {

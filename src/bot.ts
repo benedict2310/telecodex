@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { createWriteStream } from "node:fs";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 import { autoRetry } from "@grammyjs/auto-retry";
 import type { ModelReasoningEffort } from "@openai/codex-sdk";
@@ -14,7 +17,7 @@ import {
   stageFile,
   type StagedFile,
 } from "./attachments.js";
-import { collectArtifactReport, ensureOutDir, formatArtifactSummary } from "./artifacts.js";
+import { collectArtifactReport, createArtifactArchive, ensureOutDir, formatArtifactSummary } from "./artifacts.js";
 import {
   formatSessionLabel,
   renderHelpMessage,
@@ -48,9 +51,16 @@ const TOOL_OUTPUT_PREVIEW_LIMIT = 500;
 const STREAMING_PREVIEW_LIMIT = 3800;
 const FORMATTED_CHUNK_TARGET = 3000;
 const MAX_AUDIO_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_TELEGRAM_DOCUMENT_SIZE = 50 * 1024 * 1024;
+const MAX_DIRECT_ARTIFACT_COUNT = 10;
+const MAX_DIRECT_ARTIFACT_BYTES = 25 * 1024 * 1024;
+const MAX_ARCHIVE_ARTIFACT_COUNT = 100;
+const MAX_ARCHIVE_ARTIFACT_BYTES = 45 * 1024 * 1024;
 const KEYBOARD_PAGE_SIZE = 6;
 const NOOP_PAGE_CALLBACK_DATA = "noop_page";
 const LAUNCH_PROFILES_COMMAND = "/launch_profiles";
+const ATTACHMENT_RETRY_UNAVAILABLE =
+  "Cannot retry attachment turns because temporary files are cleaned up after each run. Send the file again.";
 
 type TelegramChatId = number | string;
 type TelegramParseMode = "HTML";
@@ -62,6 +72,10 @@ type ToolState = {
   messageId?: number;
   finalStatus?: RenderedText;
 };
+
+type RetryEntry =
+  | { kind: "retryable"; input: CodexPromptInput }
+  | { kind: "unavailable"; message: string };
 
 type TextOptions = {
   parseMode?: TelegramParseMode;
@@ -124,7 +138,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   const pendingUnsafeLaunchConfirmations = new Map<TelegramContextKey, string>();
   const pendingModelButtons = new Map<TelegramContextKey, KeyboardItem[]>();
   const pendingEffortButtons = new Map<TelegramContextKey, KeyboardItem[]>();
-  const lastPromptInput = new Map<TelegramContextKey, CodexPromptInput>();
+  const lastPromptInput = new Map<TelegramContextKey, RetryEntry>();
 
   registry.onRemove((key) => {
     contextBusy.delete(key);
@@ -133,6 +147,17 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     pendingUnsafeLaunchConfirmations.delete(key);
     lastPromptInput.delete(key);
   });
+
+  const rememberRetryablePrompt = (contextKey: TelegramContextKey, input: CodexPromptInput): void => {
+    lastPromptInput.set(contextKey, { kind: "retryable", input });
+  };
+
+  const rememberNonRetryableAttachment = (contextKey: TelegramContextKey): void => {
+    lastPromptInput.set(contextKey, {
+      kind: "unavailable",
+      message: ATTACHMENT_RETRY_UNAVAILABLE,
+    });
+  };
 
   const getBusyState = (
     contextKey: TelegramContextKey,
@@ -300,6 +325,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     let isFlushing = false;
     let flushPending = false;
     let finalized = false;
+    let finalizePromise: Promise<void> | undefined;
     let planMessageId: number | undefined;
     let lastRenderedPlan = "";
     let planMessageSending = false;
@@ -520,6 +546,11 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       await deliverRenderedChunks(splitMarkdownForTelegram(finalText));
     };
 
+    const ensureFinalized = (): Promise<void> => {
+      finalizePromise ??= finalizeResponse();
+      return finalizePromise;
+    };
+
     const callbacks: CodexSessionCallbacks = {
       onTextDelta: (delta: string) => {
         accumulatedText += delta;
@@ -658,7 +689,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         lastTurnUsage = usage;
       },
       onAgentEnd: () => {
-        void finalizeResponse().catch((error) => {
+        void ensureFinalized().catch((error) => {
           console.error("Failed to finalize Telegram response message", error);
         });
       },
@@ -695,7 +726,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
       await session.prompt(userInput, callbacks);
       updateSessionMetadata(contextKey, session);
-      await finalizeResponse();
+      await ensureFinalized();
     } catch (error) {
       stopTyping();
       clearFlushTimer();
@@ -733,7 +764,29 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     outDir: string,
     messageThreadId?: number,
   ): Promise<void> => {
-    const { artifacts, skippedCount } = await collectArtifactReport(outDir);
+    const directReport = await collectArtifactReport(outDir, {
+      maxFileSize: MAX_TELEGRAM_DOCUMENT_SIZE,
+      maxArtifactCount: MAX_DIRECT_ARTIFACT_COUNT,
+      maxTotalBytes: MAX_DIRECT_ARTIFACT_BYTES,
+    });
+    let artifacts = directReport.artifacts;
+    let skippedCount = directReport.skippedCount;
+    let archived = false;
+
+    if (directReport.truncated) {
+      const archiveReport = await collectArtifactReport(outDir, {
+        maxFileSize: MAX_TELEGRAM_DOCUMENT_SIZE,
+        maxArtifactCount: MAX_ARCHIVE_ARTIFACT_COUNT,
+        maxTotalBytes: MAX_ARCHIVE_ARTIFACT_BYTES,
+      });
+      if (archiveReport.artifacts.length > 0) {
+        const turnLabel = path.basename(path.dirname(outDir)) || "turn";
+        const archiveName = `${turnLabel}-${randomUUID().slice(0, 8)}-artifacts.zip`;
+        artifacts = [await createArtifactArchive(outDir, archiveReport.artifacts, archiveName)];
+        skippedCount = archiveReport.skippedCount;
+        archived = true;
+      }
+    }
 
     if (artifacts.length === 0 && skippedCount === 0) {
       return;
@@ -757,7 +810,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
     }
 
-    const summary = formatArtifactSummary(artifacts, skippedCount + failedCount);
+    const summary = formatArtifactSummary(artifacts, skippedCount + failedCount, { archived });
     if (summary) {
       await safeReply(ctx, escapeHTML(summary), { fallbackText: summary });
     }
@@ -1066,9 +1119,16 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
+    if (cached.kind === "unavailable") {
+      await safeReply(ctx, escapeHTML(cached.message), {
+        fallbackText: cached.message,
+      });
+      return;
+    }
+
     await setReaction(ctx, "👀");
     try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, cached);
+      await handleUserPrompt(ctx, contextKey, chatId, session, cached.input);
       await setReaction(ctx, "👍");
     } catch {
       await clearReaction(ctx);
@@ -1885,7 +1945,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     const { contextKey, session } = contextSession;
-    lastPromptInput.set(contextKey, userText);
+    rememberRetryablePrompt(contextKey, userText);
     await setReaction(ctx, "👀");
     try {
       await handleUserPrompt(ctx, contextKey, ctx.chat.id, session, userText);
@@ -1954,7 +2014,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    lastPromptInput.set(contextKey, transcript);
+    rememberRetryablePrompt(contextKey, transcript);
     await setReaction(ctx, "👀");
     try {
       await handleUserPrompt(ctx, contextKey, chatId, session, transcript);
@@ -2006,8 +2066,8 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     const promptInput: { text?: string; imagePaths: string[] } = { imagePaths: [tempFilePath] };
     if (caption) {
       promptInput.text = caption;
-      lastPromptInput.set(contextKey, caption);
     }
+    rememberNonRetryableAttachment(contextKey);
     await setReaction(ctx, "👀");
     try {
       await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
@@ -2102,8 +2162,8 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     const caption = ctx.message.caption?.trim();
     if (caption) {
       promptInput.text = caption;
-      lastPromptInput.set(contextKey, caption);
     }
+    rememberNonRetryableAttachment(contextKey);
 
     await setReaction(ctx, "👀");
     try {
@@ -2375,7 +2435,7 @@ async function safeEditMessage(
   }
 }
 
-async function downloadTelegramFile(
+export async function downloadTelegramFile(
   api: Context["api"],
   token: string,
   fileId: string,
@@ -2398,10 +2458,54 @@ async function downloadTelegramFile(
     throw new Error(`Failed to download Telegram file: ${response.status}`);
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(
+      `Telegram file too large (${Math.round(contentLength / 1024 / 1024)} MB, max ${Math.round(maxBytes / 1024 / 1024)} MB)`,
+    );
+  }
+
   const extension = path.extname(file.file_path) || ".bin";
   const tempPath = path.join(tmpdir(), `telecodex-file-${randomUUID()}${extension}`);
-  await writeFile(tempPath, buffer);
+
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      throw new Error(
+        `Telegram file too large (${Math.round(buffer.byteLength / 1024 / 1024)} MB, max ${Math.round(maxBytes / 1024 / 1024)} MB)`,
+      );
+    }
+    await writeFile(tempPath, buffer);
+    return tempPath;
+  }
+
+  let receivedBytes = 0;
+  const byteLimit = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      receivedBytes += chunk.byteLength;
+      if (receivedBytes > maxBytes) {
+        callback(
+          new Error(
+            `Telegram file too large (${Math.round(receivedBytes / 1024 / 1024)} MB, max ${Math.round(maxBytes / 1024 / 1024)} MB)`,
+          ),
+        );
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+
+  try {
+    await pipeline(
+      Readable.fromWeb(response.body as import("node:stream/web").ReadableStream<Uint8Array>),
+      byteLimit,
+      createWriteStream(tempPath, { flags: "wx" }),
+    );
+  } catch (error) {
+    await unlink(tempPath).catch(() => {});
+    throw error;
+  }
+
   return tempPath;
 }
 

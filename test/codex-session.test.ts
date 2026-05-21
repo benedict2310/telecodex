@@ -178,6 +178,30 @@ describe("CodexSessionService", () => {
     });
   });
 
+  it("does not pass unrelated host secrets into Codex SDK sessions", async () => {
+    const previous = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
+      TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
+    };
+
+    try {
+      process.env.OPENAI_API_KEY = "openai-key";
+      process.env.SSH_AUTH_SOCK = "/tmp/agent.sock";
+      process.env.TELEGRAM_BOT_TOKEN = "telegram-token";
+
+      await CodexSessionService.create(createConfig());
+
+      const env = mockState.createdCodexOptions[0].env;
+      expect(env).toHaveProperty("CODEX_API_KEY", "codex-key");
+      expect(env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(env).not.toHaveProperty("SSH_AUTH_SOCK");
+      expect(env).not.toHaveProperty("TELEGRAM_BOT_TOKEN");
+    } finally {
+      restoreEnv(previous);
+    }
+  });
+
   it("create accepts overrides for workspace, model, reasoning effort, launch profile, and resumeThreadId", async () => {
     const service = await CodexSessionService.create(createConfig(), {
       workspace: "/workspace/resumed",
@@ -669,7 +693,40 @@ describe("CodexSessionService", () => {
 
     release();
 
-    await expect(promptPromise).rejects.toThrow("aborted");
+    await expect(promptPromise).rejects.toThrow("The operation was aborted");
+    expect(service.isProcessing()).toBe(false);
+  });
+
+  it("normalizes Codex SDK SIGTERM abort errors after user cancellation", async () => {
+    const service = await CodexSessionService.create(createConfig());
+    const thread = mockState.createdThreads[0];
+    const callbacks = createCallbacks();
+
+    let release!: () => void;
+    let capturedSignal: AbortSignal | undefined;
+    const blocker = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    thread.runStreamed.mockImplementationOnce(async (_input: string, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return {
+        events: (async function* () {
+          await blocker;
+          if (capturedSignal?.aborted) {
+            throw new Error("Codex Exec exited with signal SIGTERM: Reading prompt from stdin...");
+          }
+          yield { type: "turn.completed", usage };
+        })(),
+      };
+    });
+
+    const promptPromise = service.prompt("stop", callbacks);
+    await Promise.resolve();
+    await service.abort();
+    release();
+
+    await expect(promptPromise).rejects.toThrow("The operation was aborted");
     expect(service.isProcessing()).toBe(false);
   });
 
@@ -982,3 +1039,13 @@ describe("CodexSessionService", () => {
     expect(mockCodexState.listModels).toHaveBeenCalledTimes(1);
   });
 });
+
+function restoreEnv(values: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+}
