@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -73,6 +73,24 @@ describe("collectArtifacts", () => {
     const report = await collectArtifactReport(testDir, 512);
     expect(report.artifacts).toHaveLength(1);
     expect(report.skippedCount).toBe(1);
+  });
+
+  it("skips symlinks that point outside the output directory", async () => {
+    const secretDir = path.join(tmpdir(), `telecodex-secret-${randomUUID()}`);
+    mkdirSync(testDir, { recursive: true });
+    mkdirSync(secretDir, { recursive: true });
+    writeFileSync(path.join(testDir, "safe.txt"), "ok");
+    writeFileSync(path.join(secretDir, "secret.txt"), "do not send");
+    symlinkSync(path.join(secretDir, "secret.txt"), path.join(testDir, "leak.txt"));
+
+    try {
+      const artifacts = await collectArtifacts(testDir);
+
+      expect(artifacts).toHaveLength(1);
+      expect(artifacts[0]?.name).toBe("safe.txt");
+    } finally {
+      await rm(secretDir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
 

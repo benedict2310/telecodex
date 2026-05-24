@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readdir, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 
 export interface Artifact {
@@ -29,6 +29,11 @@ export async function collectArtifactReport(outDir: string, maxFileSize?: number
     return { artifacts: [], skippedCount: 0 };
   }
 
+  const outDirRealPath = await realpath(outDir).catch(() => null);
+  if (!outDirRealPath) {
+    return { artifacts: [], skippedCount: 0 };
+  }
+
   const maxSize = maxFileSize ?? MAX_TELEGRAM_FILE_SIZE;
   const entries = await readdir(outDir);
   const artifacts: Artifact[] = [];
@@ -40,8 +45,13 @@ export async function collectArtifactReport(outDir: string, maxFileSize?: number
     }
 
     const fullPath = path.join(outDir, entry);
-    const fileStat = await stat(fullPath).catch(() => null);
-    if (!fileStat || !fileStat.isFile()) {
+    const fileStat = await lstat(fullPath).catch(() => null);
+    if (!fileStat || fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      continue;
+    }
+
+    const artifactRealPath = await realpath(fullPath).catch(() => null);
+    if (!artifactRealPath || !isPathInsideDirectory(artifactRealPath, outDirRealPath)) {
       continue;
     }
 
@@ -60,6 +70,11 @@ export async function collectArtifactReport(outDir: string, maxFileSize?: number
   artifacts.sort((left, right) => left.name.localeCompare(right.name));
 
   return { artifacts, skippedCount };
+}
+
+function isPathInsideDirectory(candidatePath: string, directoryPath: string): boolean {
+  const relativePath = path.relative(directoryPath, candidatePath);
+  return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
 }
 
 export function formatArtifactSummary(artifacts: Artifact[], skippedCount: number): string {
