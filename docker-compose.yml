@@ -2,13 +2,18 @@ services:
   telecodex:
     build: .
     env_file: .env
+    environment:
+      TELEGRAM_CHANNEL_ID: ${TELEGRAM_CHANNEL_ID:-}
+    init: true
     volumes:
-      - ${HOME}/.codex:/home/telecodex/.codex:rw
-      - ./workspace:/workspace:rw
+      - ${CODEX_AUTH_DIR:-./.codex}:/home/telecodex/.codex:rw
+      - ${TELECODEX_WORKSPACE_DIR:-./workspace}:/workspace:rw
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 2g
+    cpus: "2.0"
     deploy:
       resources:
         limits:

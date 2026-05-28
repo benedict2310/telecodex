@@ -4,6 +4,7 @@
   "description": "Telegram bridge for the OpenAI Codex CLI SDK",
   "license": "MIT",
   "author": "Benedict Evert",
+  "packageManager": "pnpm@11.3.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/benedict2310/telecodex"
@@ -25,18 +26,19 @@
   },
   "dependencies": {
     "@grammyjs/auto-retry": "^2.0.2",
-    "@openai/codex-sdk": "^0.116.0",
-    "grammy": "^1.41.1"
+    "@openai/codex-sdk": "^0.133.0",
+    "grammy": "^1.43.0",
+    "node-pty": "^1.1.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.0",
-    "@types/node": "^25.5.0",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3",
-    "vitest": "^3.2.4"
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^25.9.1",
+    "tsx": "^4.22.3",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.7"
   },
   "optionalDependencies": {
-    "better-sqlite3": "^11.0.0",
+    "better-sqlite3": "^12.10.0",
     "parakeet-coreml": "^2.2.0"
   }
 }

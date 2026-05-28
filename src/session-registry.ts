@@ -23,7 +23,7 @@ export class SessionRegistry {
   private onRemoveCallback?: (contextKey: TelegramContextKey) => void;
 
   constructor(private readonly config: TeleCodexConfig) {
-    this.persistPath = path.join(config.workspace, ".telecodex", "contexts.json");
+    this.persistPath = getContextPersistPath(config.workspace);
     this.loadPersistedMetadata();
   }
 
@@ -133,6 +133,15 @@ export class SessionRegistry {
       // Silently ignore load errors.
     }
   }
+}
+
+function getContextPersistPath(workspace: string): string {
+  const instance = process.env.TELECODEX_INSTANCE?.trim();
+  if (!instance || instance === "default") {
+    return path.join(workspace, ".telecodex", "contexts.json");
+  }
+
+  return path.join(workspace, ".telecodex", instance, "contexts.json");
 }
 
 function resolveLaunchProfileId(
