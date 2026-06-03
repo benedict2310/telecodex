@@ -10,6 +10,10 @@ export interface FriendlyError {
 
 const ERROR_PATTERNS: Array<{ pattern: RegExp; message: string }> = [
   {
+    pattern: /tools?.*reasoning_effort.*minimal|reasoning_effort.*minimal.*tools?/i,
+    message: "Reasoning effort minimal disables some tools. Use /effort and choose medium, then start /new.",
+  },
+  {
     pattern: /ECONNREFUSED|ENOTFOUND|ENETUNREACH|fetch failed/i,
     message: "Cannot reach the Codex API. Check your network connection.",
   },
