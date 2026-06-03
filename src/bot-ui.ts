@@ -34,6 +34,10 @@ export function renderHelpMessage(): DualText {
       title: "🔐 Auth",
       commands: [
         ["/auth", "Check auth status"],
+        ["/access", "Check Codex & API access"],
+        ["/apps", "List Developer apps"],
+        ["/apis", "Inventory VPS APIs"],
+        ["/apis_full", "Send full API inventory"],
         ["/login", "Start authentication"],
         ["/logout", "Sign out"],
       ],

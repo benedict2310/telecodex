@@ -17,13 +17,7 @@ export interface CodexModelRecord {
 }
 
 export const FALLBACK_MODELS: CodexModelRecord[] = [
-  { slug: "gpt-5.4", displayName: "GPT-5.4" },
-  { slug: "gpt-5.4-mini", displayName: "GPT-5.4-Mini" },
-  { slug: "gpt-5", displayName: "GPT-5" },
-  { slug: "o4-mini", displayName: "o4-mini" },
-  { slug: "o3", displayName: "o3" },
-  { slug: "o3-mini", displayName: "o3-mini" },
-  { slug: "gpt-4o", displayName: "GPT-4o" },
+  { slug: "gpt-5.5", displayName: "GPT-5.5" },
 ];
 
 type DatabaseCtor = new (

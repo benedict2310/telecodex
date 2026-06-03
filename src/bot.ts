@@ -832,6 +832,87 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     await safeReply(ctx, html, { fallbackText: plain });
   });
 
+  bot.command("access", async (ctx) => {
+    const contextSession = await getContextSession(ctx, { deferThreadStart: true });
+    if (!contextSession) {
+      return;
+    }
+    const { session } = contextSession;
+    const info = session.getInfo();
+    const authStatus = await checkAuthStatus(config.codexApiKey);
+    const developerAccess = await checkDeveloperApiAccess(info.workspace);
+    const fromId = ctx.from?.id;
+    const isAllowed = Boolean(fromId && config.telegramAllowedUserIdSet.has(fromId));
+    const effort = info.reasoningEffort ?? "model default";
+    const htmlLines = [
+      "<b>Access check</b>",
+      "",
+      `<b>Telegram ACL:</b> ${isAllowed ? "✅ this user is allowed" : "❌ unauthorized"}`,
+      `<b>Allowed users:</b> <code>${config.telegramAllowedUserIdSet.size}</code>`,
+      `<b>Codex auth:</b> ${authStatus.authenticated ? "✅" : "❌"} <code>${escapeHTML(authStatus.method)}</code>`,
+      `<b>Workspace:</b> <code>${escapeHTML(info.workspace)}</code>`,
+      `<b>Model:</b> <code>${escapeHTML(info.model ?? config.codexModel ?? "model default")}</code>`,
+      `<b>Effort:</b> <code>${escapeHTML(effort)}</code>`,
+      `<b>Launch:</b> <code>${escapeHTML(info.launchProfileLabel)}</code> <i>(${escapeHTML(info.launchProfileBehavior)})</i>${info.unsafeLaunch ? " ⚠️" : ""}`,
+      "",
+      `<b>Developer token:</b> ${developerAccess.tokenPresent ? "✅ present" : "❌ missing"}`,
+      `<b>/health:</b> ${renderDeveloperHealthLine(developerAccess)}`,
+      `<b>/apps:</b> ${renderDeveloperAppsLine(developerAccess)}`,
+    ];
+    const plainLines = [
+      "Access check",
+      "",
+      `Telegram ACL: ${isAllowed ? "OK this user is allowed" : "unauthorized"}`,
+      `Allowed users: ${config.telegramAllowedUserIdSet.size}`,
+      `Codex auth: ${authStatus.authenticated ? "OK" : "missing"} ${authStatus.method}`,
+      `Workspace: ${info.workspace}`,
+      `Model: ${info.model ?? config.codexModel ?? "model default"}`,
+      `Effort: ${effort}`,
+      `Launch: ${info.launchProfileLabel} (${info.launchProfileBehavior})${info.unsafeLaunch ? " [unsafe]" : ""}`,
+      "",
+      `Developer token: ${developerAccess.tokenPresent ? "present" : "missing"}`,
+      `/health: ${renderDeveloperHealthPlain(developerAccess)}`,
+      `/apps: ${renderDeveloperAppsPlain(developerAccess)}`,
+    ];
+    await safeReply(ctx, htmlLines.join("\n"), { fallbackText: plainLines.join("\n") });
+  });
+  bot.command("apps", async (ctx) => {
+    const contextSession = await getContextSession(ctx, { deferThreadStart: true });
+    if (!contextSession) {
+      return;
+    }
+    const developerAccess = await checkDeveloperApiAccess(contextSession.session.getInfo().workspace);
+    const appNames = developerAccess.appNames ?? [];
+    const htmlLines = [
+      "<b>Developer apps</b>",
+      "",
+      `<b>Status:</b> ${renderDeveloperAppsLine(developerAccess)}`,
+      ...appNames.map((name) => `• <code>${escapeHTML(name)}</code>`),
+    ];
+    const plainLines = [
+      "Developer apps",
+      "",
+      `Status: ${renderDeveloperAppsPlain(developerAccess)}`,
+      ...appNames.map((name) => `- ${name}`),
+    ];
+    await safeReply(ctx, htmlLines.join("\n"), { fallbackText: plainLines.join("\n") });
+  });
+  bot.command("apis", async (ctx) => {
+    const summary = await renderApiInventorySummary();
+    await safeReply(ctx, summary.html, { fallbackText: summary.plain });
+  });
+  bot.command("apis_full", async (ctx) => {
+    const inventoryPath = path.join("/home/wedo/telecodex", "runtime", "wedo-api-inventory.md");
+    try {
+      await ctx.replyWithDocument(new InputFile(inventoryPath, "wedo-api-inventory.md"), {
+        caption: "WEDO API inventory snapshot",
+      });
+    } catch (error) {
+      await safeReply(ctx, `<b>Failed to send inventory:</b> ${escapeHTML(friendlyErrorText(error))}`, {
+        fallbackText: `Failed to send inventory: ${friendlyErrorText(error)}`,
+      });
+    }
+  });
   bot.command("login", async (ctx) => {
     if (!ctx.chat) {
       return;
@@ -1445,7 +1526,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     const { contextKey, session } = contextSession;
-    const efforts: ModelReasoningEffort[] = ["minimal", "low", "medium", "high", "xhigh"];
+    const efforts: ModelReasoningEffort[] = ["low", "medium", "high", "xhigh"];
     const current = session.getInfo().reasoningEffort;
     const effortButtons = efforts.map((effort) => ({
       label: effort === current ? `${effort} ✓` : effort,
@@ -1842,7 +1923,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
   });
 
-  bot.callbackQuery(/^effort_(minimal|low|medium|high|xhigh)$/, async (ctx) => {
+  bot.callbackQuery(/^effort_(low|medium|high|xhigh)$/, async (ctx) => {
     const chatId = ctx.chat?.id;
     const messageId = ctx.callbackQuery.message?.message_id;
     const effort = ctx.match?.[1] as ModelReasoningEffort | undefined;
@@ -2144,6 +2225,10 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
     { command: "model", description: "View & change model" },
     { command: "effort", description: "Set reasoning effort" },
     { command: "auth", description: "Check auth status" },
+    { command: "access", description: "Check Codex & API access" },
+    { command: "apps", description: "List Developer apps" },
+    { command: "apis", description: "Inventory VPS APIs" },
+    { command: "apis_full", description: "Send full API inventory" },
     { command: "login", description: "Start authentication" },
     { command: "logout", description: "Sign out" },
     { command: "voice", description: "Voice transcription status" },
@@ -2151,6 +2236,273 @@ export async function registerCommands(bot: Bot<Context>): Promise<void> {
     { command: "attach", description: "Bind a Codex thread to this topic" },
     { command: "switch", description: "Switch to a thread by ID" },
   ]);
+}
+
+type ApiInventorySummary = {
+  html: string;
+  plain: string;
+};
+
+async function renderApiInventorySummary(): Promise<ApiInventorySummary> {
+  const inventoryPath = path.join("/home/wedo/telecodex", "runtime", "wedo-api-inventory.json");
+  try {
+    const payload = JSON.parse(await readFile(inventoryPath, "utf8")) as {
+      generatedAt?: string;
+      roots?: Array<{
+        root?: string;
+        routes?: unknown[];
+        env_names?: unknown[];
+        env_refs?: unknown[];
+        bot_commands?: unknown[];
+        urls?: unknown[];
+        provider_counts?: Record<string, number>;
+      }>;
+      units?: unknown[];
+      listeners?: unknown[];
+      probes?: Array<{ label?: string; url?: string; status?: number; summary?: unknown }>;
+    };
+    const roots = payload.roots ?? [];
+    const routeCount = roots.reduce((sum, root) => sum + (arrayLength(root.routes) ?? 0), 0);
+    const envNames = new Set<string>();
+    const providers = new Map<string, number>();
+    let commandCount = 0;
+    let urlCount = 0;
+    for (const root of roots) {
+      for (const name of stringArray(root.env_names)) {
+        envNames.add(name);
+      }
+      commandCount += arrayLength(root.bot_commands) ?? 0;
+      urlCount += arrayLength(root.urls) ?? 0;
+      for (const [provider, count] of Object.entries(root.provider_counts ?? {})) {
+        providers.set(provider, (providers.get(provider) ?? 0) + count);
+      }
+    }
+    const providerText = [...providers.entries()]
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, 12)
+      .map(([provider, count]) => `${provider}:${count}`)
+      .join(", ");
+    const probeLines = (payload.probes ?? []).slice(0, 12).map((probe) => {
+      const summary = summarizeInventoryProbe(probe.summary);
+      return `• ${probe.label ?? "probe"} <code>${probe.status ?? "?"}</code>${summary ? ` ${escapeHTML(summary)}` : ""}`;
+    });
+    const plainProbeLines = (payload.probes ?? []).slice(0, 12).map((probe) => {
+      const summary = summarizeInventoryProbe(probe.summary);
+      return `- ${probe.label ?? "probe"} ${probe.status ?? "?"}${summary ? ` ${summary}` : ""}`;
+    });
+    const html = [
+      "<b>WEDO API inventory</b>",
+      "",
+      `<b>Generated:</b> <code>${escapeHTML(payload.generatedAt ?? "unknown")}</code>`,
+      `<b>Repos scanned:</b> <code>${roots.length}</code>`,
+      `<b>Routes:</b> <code>${routeCount}</code>`,
+      `<b>Env/capability names:</b> <code>${envNames.size}</code>`,
+      `<b>Telegram commands:</b> <code>${commandCount}</code>`,
+      `<b>URLs/refs:</b> <code>${urlCount}</code>`,
+      `<b>Services:</b> <code>${arrayLength(payload.units) ?? 0}</code>`,
+      `<b>Listeners:</b> <code>${arrayLength(payload.listeners) ?? 0}</code>`,
+      `<b>Providers:</b> <code>${escapeHTML(providerText || "none")}</code>`,
+      "",
+      "<b>Live probes</b>",
+      ...probeLines,
+      "",
+      "Use /apis_full to download the full markdown inventory.",
+    ].join("\n");
+    const plain = [
+      "WEDO API inventory",
+      "",
+      `Generated: ${payload.generatedAt ?? "unknown"}`,
+      `Repos scanned: ${roots.length}`,
+      `Routes: ${routeCount}`,
+      `Env/capability names: ${envNames.size}`,
+      `Telegram commands: ${commandCount}`,
+      `URLs/refs: ${urlCount}`,
+      `Services: ${arrayLength(payload.units) ?? 0}`,
+      `Listeners: ${arrayLength(payload.listeners) ?? 0}`,
+      `Providers: ${providerText || "none"}`,
+      "",
+      "Live probes",
+      ...plainProbeLines,
+      "",
+      "Use /apis_full to download the full markdown inventory.",
+    ].join("\n");
+    return { html, plain };
+  } catch (error) {
+    const message = `API inventory is not available yet: ${friendlyErrorText(error)}`;
+    return { html: escapeHTML(message), plain: message };
+  }
+}
+
+function summarizeInventoryProbe(summary: unknown): string {
+  if (!summary || typeof summary !== "object") {
+    return "";
+  }
+  const record = summary as Record<string, unknown>;
+  const parts: string[] = [];
+  if (record.ok !== undefined) {
+    parts.push(`ok=${record.ok}`);
+  }
+  if (typeof record.state === "string") {
+    parts.push(`state=${record.state}`);
+  }
+  if (Array.isArray(record.apps)) {
+    parts.push(`apps=${record.apps.join(",")}`);
+  }
+  if (record.worker && typeof record.worker === "object") {
+    parts.push("worker=present");
+  }
+  if (record.session && typeof record.session === "object") {
+    parts.push("session=present");
+  }
+  return parts.join(" ");
+}
+
+type DeveloperApiAccess = {
+  tokenPresent: boolean;
+  healthHttpStatus?: number;
+  healthOk?: boolean;
+  healthState?: string;
+  healthLastError?: string;
+  appsHttpStatus?: number;
+  appsOk?: boolean;
+  appCount?: number;
+  appNames?: string[];
+  error?: string;
+};
+
+async function checkDeveloperApiAccess(workspace: string): Promise<DeveloperApiAccess> {
+  const tokenPath = path.join(workspace, ".auth-developer", "api-token.txt");
+  let token: string;
+  try {
+    token = (await readFile(tokenPath, "utf8")).trim();
+  } catch (error) {
+    return { tokenPresent: false, error: friendlyErrorText(error) };
+  }
+  if (!token) {
+    return { tokenPresent: false, error: "empty api token file" };
+  }
+  try {
+    const [health, apps] = await Promise.all([
+      fetchDeveloperJson("/health", token),
+      fetchDeveloperJson("/apps", token),
+    ]);
+    return {
+      tokenPresent: true,
+      healthHttpStatus: health.status,
+      healthOk: booleanValue(health.payload?.ok),
+      healthState: stringValue(health.payload?.state),
+      healthLastError: truncateAccessText(stringValue(health.payload?.lastError), 80),
+      appsHttpStatus: apps.status,
+      appsOk: booleanValue(apps.payload?.ok),
+      appCount: numberValue(apps.payload?.appCount) ?? arrayLength(apps.payload?.apps),
+      appNames: developerAppNames(apps.payload?.apps).slice(0, 8),
+    };
+  } catch (error) {
+    return { tokenPresent: true, error: friendlyErrorText(error) };
+  }
+}
+
+async function fetchDeveloperJson(pathname: string, token: string): Promise<{ status: number; payload?: Record<string, unknown> }> {
+  const response = await fetch(`http://127.0.0.1:5024${pathname}`, {
+    headers: {
+      "x-api-token": token,
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const text = await response.text();
+  let payload: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    payload = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    payload = undefined;
+  }
+  return { status: response.status, payload };
+}
+
+function renderDeveloperHealthLine(access: DeveloperApiAccess): string {
+  return escapeHTML(renderDeveloperHealthPlain(access));
+}
+
+function renderDeveloperHealthPlain(access: DeveloperApiAccess): string {
+  if (!access.tokenPresent) {
+    return "token missing";
+  }
+  if (access.error) {
+    return `error: ${access.error}`;
+  }
+  const ok = access.healthOk ? "OK" : "not ready";
+  const state = access.healthState ? ` state=${access.healthState}` : "";
+  const status = access.healthHttpStatus ? ` http=${access.healthHttpStatus}` : "";
+  const lastError = access.healthLastError ? ` error=${access.healthLastError}` : "";
+  return `${ok}${state}${status}${lastError}`;
+}
+
+function renderDeveloperAppsLine(access: DeveloperApiAccess): string {
+  return escapeHTML(renderDeveloperAppsPlain(access));
+}
+
+function renderDeveloperAppsPlain(access: DeveloperApiAccess): string {
+  if (!access.tokenPresent) {
+    return "token missing";
+  }
+  if (access.error) {
+    return `error: ${access.error}`;
+  }
+  const ok = access.appsOk ? "OK" : "not ready";
+  const count = access.appCount === undefined ? "" : ` count=${access.appCount}`;
+  const status = access.appsHttpStatus ? ` http=${access.appsHttpStatus}` : "";
+  const names = access.appNames?.length ? ` apps=${access.appNames.join(", ")}` : "";
+  return `${ok}${count}${status}${names}`;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function booleanValue(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function numberValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function arrayLength(value: unknown): number | undefined {
+  return Array.isArray(value) ? value.length : undefined;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function developerAppNames(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .map((item) => {
+      if (typeof item === "string") {
+        return item;
+      }
+      if (item && typeof item === "object") {
+        const record = item as { name?: unknown; key?: unknown; appName?: unknown; title?: unknown };
+        for (const candidate of [record.name, record.appName, record.title, record.key]) {
+          if (typeof candidate === "string" && candidate.trim()) {
+            return candidate.trim();
+          }
+        }
+      }
+      return "";
+    })
+    .filter(Boolean);
+}
+
+function truncateAccessText(value: string | undefined, maxLength: number): string | undefined {
+  if (!value || value.length <= maxLength) {
+    return value;
+  }
+  return `${value.slice(0, maxLength - 1)}…`;
 }
 
 function renderSessionInfoPlain(info: CodexSessionInfo): string {
