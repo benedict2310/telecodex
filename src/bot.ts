@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { autoRetry } from "@grammyjs/auto-retry";
 import type { ModelReasoningEffort } from "@openai/codex-sdk";
+import { AbortController as TelegramAbortController, type AbortSignal as TelegramAbortSignal } from "abort-controller";
 import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 
 import {
@@ -36,23 +37,35 @@ import {
 import { getThread } from "./codex-state.js";
 import type { TeleCodexConfig, ToolVerbosity } from "./config.js";
 import { contextKeyFromCtx, isTopicContextKey, parseContextKey, type TelegramContextKey } from "./context-key.js";
-import { friendlyErrorText } from "./error-messages.js";
+import { codexCapacityRetryDelayMs, friendlyErrorText } from "./error-messages.js";
+import {
+  type EnqueueForegroundTextPromptResult,
+  type ForegroundTextPromptEntry,
+  type ForegroundTextPromptClaim,
+  ForegroundTextPromptQueue,
+} from "./foreground-prompt-queue.js";
 import { escapeHTML, formatTelegramHTML } from "./format.js";
+import { stripVisiblePromptGuardEcho, withTelegramReplyStyleGuard } from "./prompt-guard.js";
 import { SessionRegistry } from "./session-registry.js";
-import { getAvailableBackends, transcribeAudio } from "./voice.js";
+import { getTranscriptionBackendStatus, transcribeAudio } from "./voice.js";
 
 const TELEGRAM_MESSAGE_LIMIT = 4000;
 const EDIT_DEBOUNCE_MS = 1500;
 const TYPING_INTERVAL_MS = 4500;
+const DURABLE_FOREGROUND_CLAIM_HEARTBEAT_MS = 10_000;
+const DURABLE_FOREGROUND_REPLAY_FAILURE_RETRY_MS = 60_000;
 const TOOL_OUTPUT_PREVIEW_LIMIT = 500;
 const STREAMING_PREVIEW_LIMIT = 3800;
 const FORMATTED_CHUNK_TARGET = 3000;
 const MAX_AUDIO_FILE_SIZE = 25 * 1024 * 1024;
+const DEFAULT_TELEGRAM_API_CALL_TIMEOUT_MS = 30_000;
+const DEFAULT_TELEGRAM_FILE_DOWNLOAD_TIMEOUT_MS = 60_000;
 const KEYBOARD_PAGE_SIZE = 6;
 const NOOP_PAGE_CALLBACK_DATA = "noop_page";
 const LAUNCH_PROFILES_COMMAND = "/launch_profiles";
 
 type TelegramChatId = number | string;
+type TelegramChatAction = "typing" | "upload_photo" | "upload_document";
 type TelegramParseMode = "HTML";
 type KeyboardItem = { label: string; callbackData: string };
 
@@ -79,6 +92,108 @@ type RenderedText = {
 type RenderedChunk = RenderedText & {
   sourceText: string;
 };
+
+type BusyState = {
+  processing: boolean;
+  switching: boolean;
+  transcribing: number;
+  activeSession?: CodexSessionService;
+  abortRequested: boolean;
+  supersededByFollowUp: boolean;
+};
+
+type QueuedPrompt = {
+  ctx: Context;
+  chatId: TelegramChatId;
+  session: CodexSessionService;
+  status: "pending" | "ready" | "skipped";
+  input?: CodexPromptInput;
+  durableTextPromptIds?: string[];
+  durableHeartbeat?: ReturnType<typeof setInterval>;
+  receiptReaction?: Promise<void>;
+  reactionTargets?: PromptReaction[];
+  afterPrompt?: () => Promise<void>;
+};
+
+type PromptReaction = {
+  ctx: Context;
+  receiptReaction?: Promise<void>;
+};
+
+type PendingTextCoalesce = {
+  contextKey: TelegramContextKey;
+  ctx: Context;
+  chatId: TelegramChatId;
+  session: CodexSessionService;
+  texts: string[];
+  durableTextPromptIds: string[];
+  reactionTargets: PromptReaction[];
+  timer: ReturnType<typeof setTimeout>;
+  heartbeat: ReturnType<typeof setInterval>;
+};
+
+type DurableForegroundTextPrompt = Pick<EnqueueForegroundTextPromptResult, "id" | "inserted"> & {
+  claimedForScheduling: boolean;
+  claimToken?: string;
+};
+
+type ClaimedForegroundTextReplay = {
+  entry: ForegroundTextPromptEntry;
+  durableTextPrompt: DurableForegroundTextPrompt;
+};
+
+export function formatTelegramIngressAuditLine(ctx: Context, authorized: boolean): string {
+  const updateId = (ctx.update as { update_id?: number } | undefined)?.update_id ?? "unknown";
+  const updateType = ctx.message ? "message" : ctx.callbackQuery ? "callback_query" : "unknown";
+  const fromId = ctx.from?.id ?? "unknown";
+  const chatId = ctx.chat?.id ?? "unknown";
+  const chatType = ctx.chat?.type ?? "unknown";
+  const messageId = ctx.message?.message_id ?? ctx.callbackQuery?.message?.message_id ?? "unknown";
+  return [
+    `Telegram ingress update_id=${updateId}`,
+    `type=${updateType}`,
+    `from_id=${fromId}`,
+    `chat_id=${chatId}`,
+    `chat_type=${chatType}`,
+    `message_id=${messageId}`,
+    `authorized=${authorized ? "yes" : "no"}`,
+  ].join(" ");
+}
+
+class CodexTurnTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Codex turn timed out after ${timeoutMs}ms`);
+    this.name = "CodexTurnTimeoutError";
+  }
+}
+
+class CodexTurnAbortGraceError extends Error {
+  constructor(timeoutMs: number, abortGraceMs: number) {
+    super(`Codex turn remained active after timeout abort grace (${timeoutMs}ms + ${abortGraceMs}ms)`);
+    this.name = "CodexTurnAbortGraceError";
+  }
+}
+
+export type BotRecoveryOptions = {
+  onFatalRecovery?: (error: Error) => void;
+};
+
+const SOURCE_REQUEST_RE =
+  /((?:show|include|with|provide|send|list|cite|add|attach|give)\s+(?:me\s+)?(?:the\s+)?(?:visible\s+)?(?:sources?|references?|citations?|sauces?|links?|urls?)|official\s+(?:site|url|link)|source\s*block|(?:给|列|带|附|发|贴|提供|保留|加上|展示|显示).{0,12}(?:引用|来源|出处|参考资料|链接|网址|官网)|(?:引用|来源|出处|参考资料|链接|网址|官网).{0,12}(?:发我|给我|列出|带上|附上|也要|保留|贴出来))/i;
+const SOURCE_PRESERVE_RE =
+  /((?:不要省略|不要漏|别忘了|记得|请给|发我|给我|带上|附上|列出).{0,12}(?:sources?|references?|citations?|links?|urls?|引用|来源|出处|参考资料|链接|网址|官网)|(?:sources?|references?|citations?|links?|urls?|引用|来源|出处|参考资料|链接|网址|官网).{0,12}(?:发我|给我|不要省略|不要漏|别忘了|带上|附上|列出))/i;
+const SOURCE_DIRECT_NEED_RE =
+  /(?:^|[\s，。！？；：,.!?;:])(?:我)?需要(?:一下|下)?(?:引用|来源|出处|参考资料|链接|网址|官网)(?:[\s，。！？；：,.!?;:]|$)/i;
+const SOURCE_NEGATION_RE =
+  /((?:no|without|do\s+not|don't|dont|never|skip|omit)\s+(?:visible\s+)?(?:sources?|references?|citations?|sauces?|links?)|(?:不要|别|不用|无需|不需要|不要发|别发|不要给|别给|不要带|别带|不要加|别加).{0,8}(?:sources?|references?|citations?|sauces?|links?|source\s*block|引用|来源|出处|参考资料|链接|链接来源)|(?:sources?|references?|citations?|sauces?|links?|引用|来源|出处|参考资料|链接).{0,8}(?:不要|别|不用|无需|不需要))/i;
+const SOURCE_HEADING_LINE_RE =
+  /^\s*(?:[-*•]\s*)?(?:sources?|references?|citations?|source\s*block|来源|引用|出处|参考资料|资料来源|sauces?)\s*[:：]\s*$/i;
+const SOURCE_HEADING_WITH_URL_RE =
+  /^\s*(?:[-*•]\s*)?(?:sources?|references?|citations?|source\s*block|来源|引用|出处|参考资料|资料来源|sauces?)\s*[:：]\s*.*(?:https?:\/\/|www\.|\[[^\]]+\]\(https?:\/\/).*/i;
+const SOURCE_HEADING_WITH_TEXT_RE =
+  /^\s*(?:[-*•]\s*)?(?:sources?|references?|citations?|source\s*block|来源|引用|出处|参考资料|资料来源|sauces?)\s*[:：]\s*\S.*$/i;
+const URL_IN_LINE_RE = /(?:https?:\/\/|www\.|\[[^\]]+\]\(https?:\/\/)/i;
+const URL_ONLY_LINE_RE = /^\s*(?:[-*•]\s*)?(?:https?:\/\/|www\.|\[[^\]]+\]\(https?:\/\/)[^\n]*$/i;
 
 function paginateKeyboard(items: KeyboardItem[], page: number, prefix: string): InlineKeyboard {
   const totalPages = Math.max(1, Math.ceil(items.length / KEYBOARD_PAGE_SIZE));
@@ -107,14 +222,257 @@ function paginateKeyboard(items: KeyboardItem[], page: number, prefix: string): 
   return keyboard;
 }
 
-export function createBot(config: TeleCodexConfig, registry: SessionRegistry): Bot<Context> {
+function userRequestedSources(userText: string): boolean {
+  return (
+    SOURCE_DIRECT_NEED_RE.test(userText) ||
+    SOURCE_PRESERVE_RE.test(userText) ||
+    (SOURCE_REQUEST_RE.test(userText) && !SOURCE_NEGATION_RE.test(userText))
+  );
+}
+
+function visibleUserText(input: CodexPromptInput): string {
+  if (typeof input === "string") {
+    return input;
+  }
+
+  return input.text ?? "";
+}
+
+function padTwoDigits(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function localDateStamp(now = new Date()): string {
+  return [
+    now.getFullYear(),
+    padTwoDigits(now.getMonth() + 1),
+    padTwoDigits(now.getDate()),
+  ].join("-");
+}
+
+function todaySessionFile(root: string, now = new Date()): string {
+  return path.join(root, `${localDateStamp(now)}.md`);
+}
+
+function turnTimestamp(now = new Date()): string {
+  return [
+    padTwoDigits(now.getHours()),
+    padTwoDigits(now.getMinutes()),
+    padTwoDigits(now.getSeconds()),
+  ].join(":");
+}
+
+function sanitizeTurnText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim();
+}
+
+function turnMetadata(ctx: Context, contextKey: TelegramContextKey, session: CodexSessionService): string {
+  const chatId = ctx.chat?.id;
+  const messageId = ctx.message?.message_id;
+  const ids = chatId !== undefined && messageId !== undefined ? `${chatId}:${messageId}` : "unknown";
+  const threadId = session.getInfo().threadId;
+  return [
+    `message_id=${ids}`,
+    `context_key=${contextKey}`,
+    threadId ? `thread_id=${threadId}` : undefined,
+  ]
+    .filter((item): item is string => Boolean(item))
+    .join("; ");
+}
+
+async function appendMemoryTranscriptTurn(
+  config: TeleCodexConfig,
+  ctx: Context,
+  contextKey: TelegramContextKey,
+  session: CodexSessionService,
+  tag: "user-raw" | "bot-raw",
+  text: string,
+): Promise<void> {
+  const root = config.memoryTranscriptRoot;
+  const body = sanitizeTurnText(text);
+  if (!root || !body) {
+    return;
+  }
+
+  await mkdir(root, { recursive: true });
+  const file = todaySessionFile(root);
+  const block = [
+    `## ${turnTimestamp()} [${tag}]`,
+    `<!-- ${turnMetadata(ctx, contextKey, session)} -->`,
+    body,
+    "",
+  ].join("\n");
+  await appendFile(file, block, "utf8");
+}
+
+async function waitForCodexPrompt(
+  session: CodexSessionService,
+  promptPromise: Promise<void>,
+  timeoutMs: number | undefined,
+  options?: {
+    abortGraceMs?: number;
+    onSettledAfterTimeout?: () => Promise<void>;
+    onFatalRecovery?: (error: Error) => void;
+    shouldAbortOnTimeout?: () => boolean;
+  },
+): Promise<void> {
+  if (!timeoutMs) {
+    await promptPromise;
+    return;
+  }
+
+  let timedOut = false;
+  let notifiedPostTimeoutSettle = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let abortGraceTimeout: ReturnType<typeof setTimeout> | undefined;
+  const abortGraceMs = options?.abortGraceMs ?? timeoutMs;
+  const onFatalRecovery = options?.onFatalRecovery;
+  const notifyPromptSettledAfterTimeout = (error?: unknown): void => {
+    if (!timedOut || notifiedPostTimeoutSettle) {
+      return;
+    }
+    notifiedPostTimeoutSettle = true;
+    if (abortGraceTimeout) {
+      clearTimeout(abortGraceTimeout);
+      abortGraceTimeout = undefined;
+    }
+
+    if (error && !isAbortLikeError(error)) {
+      console.error("Codex prompt error after timeout abort:", formatError(error));
+    }
+
+    if (!options?.onSettledAfterTimeout) {
+      return;
+    }
+
+    void options.onSettledAfterTimeout().catch((callbackError) => {
+      console.error("Failed to drain queued prompts after timeout abort:", formatError(callbackError));
+    });
+  };
+  const observedPromptPromise = promptPromise.catch((error) => {
+    if (timedOut) {
+      notifyPromptSettledAfterTimeout(error);
+      return;
+    }
+    throw error;
+  }).then(() => {
+    notifyPromptSettledAfterTimeout();
+  });
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => {
+      timedOut = true;
+      if (options?.shouldAbortOnTimeout?.() ?? true) {
+        void session.abort().catch((error) => {
+          console.error("Failed to abort timed-out Codex turn:", formatError(error));
+        });
+      }
+      if (abortGraceMs && onFatalRecovery) {
+        abortGraceTimeout = setTimeout(() => {
+          if (notifiedPostTimeoutSettle || !session.isProcessing()) {
+            return;
+          }
+          onFatalRecovery(new CodexTurnAbortGraceError(timeoutMs, abortGraceMs));
+        }, abortGraceMs);
+      }
+      reject(new CodexTurnTimeoutError(timeoutMs));
+    }, timeoutMs);
+  });
+
+  try {
+    await Promise.race([observedPromptPromise, timeoutPromise]);
+  } finally {
+    if (timeout) {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+function stripVisibleSourceFooter(userText: string, replyText: string): string {
+  if (!replyText || userRequestedSources(userText)) {
+    return replyText;
+  }
+
+  const trimmed = replyText.trimEnd();
+  const lines = trimmed.split("\n");
+  let last = lines.length - 1;
+  while (last >= 0 && !lines[last]?.trim()) {
+    last -= 1;
+  }
+  if (last < 0) {
+    return "";
+  }
+
+  const trailingParagraphStart = findTrailingParagraphStart(lines, last);
+  const sourceHeadingInTrailingParagraph = findSourceHeadingInRange(lines, trailingParagraphStart, last);
+  if (sourceHeadingInTrailingParagraph !== undefined) {
+    return lines.slice(0, sourceHeadingInTrailingParagraph).join("\n").trimEnd();
+  }
+
+  let cursor = last;
+  let sawUrl = false;
+  while (cursor >= 0) {
+    const line = lines[cursor] ?? "";
+    if (!line.trim()) {
+      cursor -= 1;
+      continue;
+    }
+    if (!URL_IN_LINE_RE.test(line)) {
+      break;
+    }
+    sawUrl = true;
+    cursor -= 1;
+  }
+
+  if (!sawUrl) {
+    return trimmed;
+  }
+
+  let heading = cursor;
+  while (heading >= 0 && !lines[heading]?.trim()) {
+    heading -= 1;
+  }
+
+  if (heading >= 0 && SOURCE_HEADING_LINE_RE.test(lines[heading] ?? "")) {
+    return lines.slice(0, heading).join("\n").trimEnd();
+  }
+
+  const tailStart = cursor + 1;
+  const tailLines = lines.slice(tailStart).filter((line) => line.trim());
+  if (tailLines.length > 0 && tailLines.every((line) => URL_ONLY_LINE_RE.test(line))) {
+    return lines.slice(0, tailStart).join("\n").trimEnd();
+  }
+
+  return trimmed;
+}
+
+function findTrailingParagraphStart(lines: string[], last: number): number {
+  let start = last;
+  while (start > 0 && lines[start - 1]?.trim()) {
+    start -= 1;
+  }
+  return start;
+}
+
+function findSourceHeadingInRange(lines: string[], start: number, end: number): number | undefined {
+  for (let index = start; index <= end; index += 1) {
+    const line = lines[index] ?? "";
+    if (SOURCE_HEADING_LINE_RE.test(line) || SOURCE_HEADING_WITH_TEXT_RE.test(line) || SOURCE_HEADING_WITH_URL_RE.test(line)) {
+      return index;
+    }
+  }
+  return undefined;
+}
+
+export function createBot(
+  config: TeleCodexConfig,
+  registry: SessionRegistry,
+  recoveryOptions: BotRecoveryOptions = {},
+): Bot<Context> {
   const bot = new Bot<Context>(config.telegramBotToken);
   bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 10 }));
+  const foregroundTextQueue = new ForegroundTextPromptQueue(config.workspace);
 
-  const contextBusy = new Map<
-    TelegramContextKey,
-    { processing: boolean; switching: boolean; transcribing: boolean }
-  >();
+  const contextBusy = new Map<TelegramContextKey, BusyState>();
   const pendingSessionPicks = new Map<TelegramContextKey, string[]>();
   const pendingWorkspacePicks = new Map<TelegramContextKey, string[]>();
   const pendingSessionButtons = new Map<TelegramContextKey, KeyboardItem[]>();
@@ -125,30 +483,159 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   const pendingModelButtons = new Map<TelegramContextKey, KeyboardItem[]>();
   const pendingEffortButtons = new Map<TelegramContextKey, KeyboardItem[]>();
   const lastPromptInput = new Map<TelegramContextKey, CodexPromptInput>();
+  const pendingPromptQueues = new Map<TelegramContextKey, QueuedPrompt[]>();
+  const drainingPromptQueues = new Set<TelegramContextKey>();
+  const pendingTextCoalesces = new Map<string, PendingTextCoalesce>();
+  const scheduledDurableForegroundTextPromptIds = new Set<string>();
+  const durableForegroundTextPromptClaimTokens = new Map<string, string>();
+  const durableForegroundTextPromptScheduleHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
+  const durableForegroundTextPromptReleasePromises = new Map<string, Promise<void>>();
+  const activeTelegramChatActions = new Set<string>();
+  let foregroundReplayScheduling: Promise<void> | undefined;
+  let durableForegroundRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let durableForegroundRetryTimerDueAt: number | undefined;
 
   registry.onRemove((key) => {
+    const queuedPrompts = pendingPromptQueues.get(key) ?? [];
+    for (const queuedPrompt of queuedPrompts) {
+      stopQueuedPromptHeartbeat(queuedPrompt);
+    }
+    const queuedDurableTextPromptIds = queuedPrompts.flatMap((item) => item.durableTextPromptIds ?? []);
+    if (queuedDurableTextPromptIds.length > 0) {
+      void releaseDurableForegroundTextPromptIds(
+        queuedDurableTextPromptIds,
+        "pending",
+        "Failed to preserve durable queued foreground text prompts after context removal:",
+      );
+    }
     contextBusy.delete(key);
     pendingLaunchPicks.delete(key);
     pendingLaunchButtons.delete(key);
     pendingUnsafeLaunchConfirmations.delete(key);
     lastPromptInput.delete(key);
+    pendingPromptQueues.delete(key);
+    drainingPromptQueues.delete(key);
+    for (const [coalesceKey, pending] of pendingTextCoalesces) {
+      if (pending.contextKey === key) {
+        clearTimeout(pending.timer);
+        clearInterval(pending.heartbeat);
+        pendingTextCoalesces.delete(coalesceKey);
+        void releaseDurableForegroundTextPromptIds(
+          pending.durableTextPromptIds,
+          "pending",
+          "Failed to preserve durable coalesced foreground text prompts after context removal:",
+        );
+        void failPromptReactions(pending.reactionTargets).catch((error) => {
+          console.error("Failed to clear coalesced Telegram text reactions after context removal:", error);
+        });
+      }
+    }
   });
 
-  const getBusyState = (
-    contextKey: TelegramContextKey,
-  ): { processing: boolean; switching: boolean; transcribing: boolean } => {
+  const getBusyState = (contextKey: TelegramContextKey): BusyState => {
     let state = contextBusy.get(contextKey);
     if (!state) {
-      state = { processing: false, switching: false, transcribing: false };
+      state = {
+        processing: false,
+        switching: false,
+        transcribing: 0,
+        abortRequested: false,
+        supersededByFollowUp: false,
+      };
       contextBusy.set(contextKey, state);
     }
     return state;
   };
 
+  const hasPendingTextCoalesce = (contextKey: TelegramContextKey): boolean => {
+    for (const pending of pendingTextCoalesces.values()) {
+      if (pending.contextKey === contextKey) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const isBusy = (contextKey: TelegramContextKey): boolean => {
     const state = contextBusy.get(contextKey);
     const session = registry.get(contextKey);
-    return Boolean(state?.processing || state?.switching || state?.transcribing || session?.isProcessing());
+    return Boolean(
+      state?.processing ||
+        state?.switching ||
+        state?.transcribing ||
+        session?.isProcessing() ||
+        hasPendingTextCoalesce(contextKey),
+    );
+  };
+
+  const hasQueuedFollowUp = (contextKey: TelegramContextKey): boolean => {
+    return (
+      (pendingPromptQueues.get(contextKey)?.some((item) => item.status !== "skipped") ?? false) ||
+      hasPendingTextCoalesce(contextKey)
+    );
+  };
+
+  const interruptActivePrompt = (contextKey: TelegramContextKey): void => {
+    const busyState = getBusyState(contextKey);
+    const activeSession = busyState.activeSession ?? registry.get(contextKey);
+    if (busyState.abortRequested || (!busyState.processing && !activeSession?.isProcessing())) {
+      return;
+    }
+
+    busyState.abortRequested = true;
+    busyState.supersededByFollowUp = true;
+    void activeSession?.abort().catch((error) => {
+      console.error("Failed to abort active Codex turn after Telegram follow-up:", formatError(error));
+    });
+  };
+
+  const waitForForegroundReplayScheduling = async (): Promise<void> => {
+    if (!foregroundReplayScheduling) {
+      return;
+    }
+    await foregroundReplayScheduling;
+  };
+
+  const scheduleDurableForegroundRetryReplay = (nextAttemptAt: number): void => {
+    if (
+      durableForegroundRetryTimer &&
+      durableForegroundRetryTimerDueAt !== undefined &&
+      durableForegroundRetryTimerDueAt <= nextAttemptAt
+    ) {
+      return;
+    }
+
+    if (durableForegroundRetryTimer) {
+      clearTimeout(durableForegroundRetryTimer);
+    }
+
+    durableForegroundRetryTimerDueAt = nextAttemptAt;
+    const delayMs = Math.max(0, nextAttemptAt - Date.now());
+    durableForegroundRetryTimer = setTimeout(() => {
+      durableForegroundRetryTimer = undefined;
+      durableForegroundRetryTimerDueAt = undefined;
+      void replayForegroundTextPrompts()
+        .catch((error) => {
+          console.error("Failed to replay retryable durable foreground text prompts:", formatError(error));
+        })
+        .finally(() => {
+          void scheduleNextDurableForegroundRetryFromQueue().catch((error) => {
+            console.error("Failed to schedule next durable foreground retry:", formatError(error));
+          });
+        });
+    }, delayMs);
+  };
+
+  const scheduleNextDurableForegroundRetryFromQueue = async (): Promise<void> => {
+    const now = Date.now();
+    const nextAttemptAt = (await foregroundTextQueue.list())
+      .filter((entry) => entry.status === "pending" && entry.nextAttemptAt !== undefined && entry.nextAttemptAt > now)
+      .map((entry) => entry.nextAttemptAt!)
+      .sort((left, right) => left - right)[0];
+
+    if (nextAttemptAt !== undefined) {
+      scheduleDurableForegroundRetryReplay(nextAttemptAt);
+    }
   };
 
   const getContextSession = async (
@@ -160,6 +647,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return null;
     }
 
+    await waitForForegroundReplayScheduling();
     const session = await registry.getOrCreate(contextKey, options);
     return { contextKey, session };
   };
@@ -203,7 +691,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       await ctx.answerCallbackQuery();
       try {
         const keyboard = paginateKeyboard(buttons, page, prefix);
-        await bot.api.editMessageReplyMarkup(chatId, messageId, { reply_markup: keyboard });
+        await withTelegramApiTimeout("Telegram editMessageReplyMarkup", (signal) =>
+          bot.api.editMessageReplyMarkup(chatId, messageId, { reply_markup: keyboard }, signal),
+        );
       } catch (error) {
         if (!isMessageNotModifiedError(error)) {
           console.error(`Failed to update ${prefix} keyboard page`, error);
@@ -216,6 +706,30 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     await safeReply(ctx, escapeHTML("Still working on previous message..."), {
       fallbackText: "Still working on previous message...",
     });
+  };
+
+  const rememberPromptInput = (contextKey: TelegramContextKey, input: CodexPromptInput): void => {
+    if (typeof input === "string") {
+      lastPromptInput.set(contextKey, input);
+      return;
+    }
+
+    if (input.text) {
+      lastPromptInput.set(contextKey, input.text);
+    }
+  };
+
+  const startTranscribing = (contextKey: TelegramContextKey): (() => void) => {
+    const busyState = getBusyState(contextKey);
+    busyState.transcribing += 1;
+    let stopped = false;
+    return () => {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      busyState.transcribing = Math.max(0, busyState.transcribing - 1);
+    };
   };
 
   const setReaction = async (ctx: Context, emoji: "👀" | "👍" | "❤" | "🔥" | "👏"): Promise<void> => {
@@ -248,6 +762,527 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
   };
 
+  const completeReaction = async (ctx: Context, receiptReaction?: Promise<void>): Promise<void> => {
+    if (receiptReaction) {
+      void receiptReaction.finally(() => {
+        void setReaction(ctx, "👍");
+      }).catch(() => {});
+    }
+    void setReaction(ctx, "👍").catch(() => {});
+  };
+
+  const failReaction = async (ctx: Context, receiptReaction?: Promise<void>): Promise<void> => {
+    if (receiptReaction) {
+      void receiptReaction.finally(() => {
+        void clearReaction(ctx);
+      }).catch(() => {});
+    }
+    void clearReaction(ctx).catch(() => {});
+  };
+
+  const promptReactionTargets = (item: QueuedPrompt): PromptReaction[] => {
+    return item.reactionTargets ?? [{ ctx: item.ctx, receiptReaction: item.receiptReaction }];
+  };
+
+  const durableForegroundTextPromptIdFor = (
+    contextKey: TelegramContextKey,
+    ctx: Context,
+  ): string | undefined => {
+    const messageId = ctx.message?.message_id;
+    if (messageId === undefined) {
+      return undefined;
+    }
+    return `${contextKey}:${messageId}`;
+  };
+
+  const isDurableForegroundTextPromptScheduled = (id: string): boolean => {
+    return scheduledDurableForegroundTextPromptIds.has(id);
+  };
+
+  const markDurableForegroundTextPromptIdsScheduled = (ids: string[] | undefined): void => {
+    for (const id of ids ?? []) {
+      scheduledDurableForegroundTextPromptIds.add(id);
+    }
+  };
+
+  const stopDurableForegroundTextPromptScheduleHeartbeat = (id: string): void => {
+    const heartbeat = durableForegroundTextPromptScheduleHeartbeats.get(id);
+    if (!heartbeat) {
+      return;
+    }
+    clearInterval(heartbeat);
+    durableForegroundTextPromptScheduleHeartbeats.delete(id);
+  };
+
+  const markDurableForegroundTextPromptIdsUnscheduled = (ids: string[] | undefined): void => {
+    for (const id of ids ?? []) {
+      scheduledDurableForegroundTextPromptIds.delete(id);
+      durableForegroundTextPromptClaimTokens.delete(id);
+      stopDurableForegroundTextPromptScheduleHeartbeat(id);
+    }
+  };
+
+  const durableForegroundTextPromptClaimsFor = (ids: string[] | undefined): ForegroundTextPromptClaim[] => {
+    const claims: ForegroundTextPromptClaim[] = [];
+    for (const id of ids ?? []) {
+      const claimToken = durableForegroundTextPromptClaimTokens.get(id);
+      if (claimToken) {
+        claims.push({ id, claimToken });
+      }
+    }
+    return claims;
+  };
+
+  const startDurableForegroundTextPromptHeartbeat = (
+    ids: string[] | undefined,
+    errorMessage: string,
+  ): ReturnType<typeof setInterval> | undefined => {
+    const durableIds = ids?.filter((id, index, allIds) => allIds.indexOf(id) === index) ?? [];
+    if (durableIds.length === 0) {
+      return undefined;
+    }
+
+    return setInterval(() => {
+      const claims = durableForegroundTextPromptClaimsFor(durableIds);
+      if (claims.length === 0) {
+        return;
+      }
+      void foregroundTextQueue.touchClaimedMany(claims).catch((error) => {
+        console.error(errorMessage, formatError(error));
+      });
+    }, DURABLE_FOREGROUND_CLAIM_HEARTBEAT_MS);
+  };
+
+  const startDurableForegroundTextPromptScheduleHeartbeat = (id: string): void => {
+    if (durableForegroundTextPromptScheduleHeartbeats.has(id)) {
+      return;
+    }
+    const heartbeat = startDurableForegroundTextPromptHeartbeat(
+      [id],
+      "Failed to heartbeat scheduled durable foreground text prompt claim:",
+    );
+    if (heartbeat) {
+      durableForegroundTextPromptScheduleHeartbeats.set(id, heartbeat);
+    }
+  };
+
+  function stopQueuedPromptHeartbeat(item: QueuedPrompt): void {
+    if (!item.durableHeartbeat) {
+      return;
+    }
+    clearInterval(item.durableHeartbeat);
+    item.durableHeartbeat = undefined;
+  }
+
+  const waitForDurableForegroundTextPromptRelease = async (id: string): Promise<void> => {
+    await durableForegroundTextPromptReleasePromises.get(id);
+  };
+
+  const releaseDurableForegroundTextPromptIds = async (
+    ids: string[] | undefined,
+    action: "pending" | "remove",
+    errorMessage: string,
+    options: { nextAttemptAt?: number } = {},
+  ): Promise<void> => {
+    const durableIds = ids ?? [];
+    if (durableIds.length === 0) {
+      return;
+    }
+
+    const claims = durableForegroundTextPromptClaimsFor(durableIds);
+    const releasePromise = Promise.resolve()
+      .then(async () => {
+        if (claims.length === 0) {
+          return;
+        }
+        if (action === "pending") {
+          await foregroundTextQueue.markPendingClaimedMany(claims, {
+            nextAttemptAt: options.nextAttemptAt,
+          });
+        } else {
+          await foregroundTextQueue.removeClaimedMany(claims);
+        }
+      })
+      .catch((error) => {
+        console.error(errorMessage, formatError(error));
+      })
+      .finally(() => {
+        markDurableForegroundTextPromptIdsUnscheduled(durableIds);
+        for (const id of durableIds) {
+          if (durableForegroundTextPromptReleasePromises.get(id) === releasePromise) {
+            durableForegroundTextPromptReleasePromises.delete(id);
+          }
+        }
+      });
+
+    for (const id of durableIds) {
+      durableForegroundTextPromptReleasePromises.set(id, releasePromise);
+    }
+
+    await releasePromise;
+  };
+
+  const claimDurableForegroundTextPromptForScheduling = async (
+    id: string,
+    inserted: boolean,
+  ): Promise<DurableForegroundTextPrompt> => {
+    if (scheduledDurableForegroundTextPromptIds.has(id)) {
+      return { id, inserted, claimedForScheduling: false };
+    }
+
+    const claimed = await foregroundTextQueue.claim(id);
+    if (!claimed) {
+      return { id, inserted, claimedForScheduling: false };
+    }
+
+    markDurableForegroundTextPromptIdsScheduled([id]);
+    if (claimed.claimToken) {
+      durableForegroundTextPromptClaimTokens.set(id, claimed.claimToken);
+      startDurableForegroundTextPromptScheduleHeartbeat(id);
+    }
+    return { id, inserted, claimedForScheduling: true, claimToken: claimed.claimToken };
+  };
+
+  const completePromptReactions = async (targets: PromptReaction[]): Promise<void> => {
+    await Promise.all(targets.map((target) => completeReaction(target.ctx, target.receiptReaction)));
+  };
+
+  const failPromptReactions = async (targets: PromptReaction[]): Promise<void> => {
+    await Promise.all(targets.map((target) => failReaction(target.ctx, target.receiptReaction)));
+  };
+
+  const sendRepeatingChatAction = async <T>(
+    chatId: TelegramChatId,
+    action: TelegramChatAction,
+    task: () => Promise<T>,
+    messageThreadId?: number,
+  ): Promise<T> => {
+    const interval = setInterval(() => {
+      sendChatActionBestEffort(chatId, action, messageThreadId);
+    }, TYPING_INTERVAL_MS);
+
+    sendChatActionBestEffort(chatId, action, messageThreadId);
+
+    try {
+      return await task();
+    } finally {
+      clearInterval(interval);
+    }
+  };
+
+  const sendChatActionBestEffort = (
+    chatId: TelegramChatId,
+    action: TelegramChatAction,
+    messageThreadId?: number,
+  ): void => {
+    const key = `${chatId}:${messageThreadId ?? ""}:${action}`;
+    if (activeTelegramChatActions.has(key)) {
+      return;
+    }
+    activeTelegramChatActions.add(key);
+    const options = messageThreadId ? { message_thread_id: messageThreadId } : {};
+    void withTelegramApiTimeout("Telegram sendChatAction", (signal) =>
+      bot.api.sendChatAction(chatId, action, options, signal),
+    )
+      .catch((error) => {
+        console.warn(`Failed to send Telegram chat action: ${friendlyErrorText(error)}`);
+      })
+      .finally(() => {
+        activeTelegramChatActions.delete(key);
+      });
+  };
+
+  const enqueuePrompt = (
+    contextKey: TelegramContextKey,
+    item: QueuedPrompt,
+  ): QueuedPrompt => {
+    const queue = pendingPromptQueues.get(contextKey) ?? [];
+    item.durableHeartbeat ??= startDurableForegroundTextPromptHeartbeat(
+      item.durableTextPromptIds,
+      "Failed to heartbeat queued durable foreground text prompt claim:",
+    );
+    queue.push(item);
+    pendingPromptQueues.set(contextKey, queue);
+    return item;
+  };
+
+  const drainQueuedPrompts = async (contextKey: TelegramContextKey): Promise<void> => {
+    if (drainingPromptQueues.has(contextKey) || isBusy(contextKey)) {
+      return;
+    }
+
+    drainingPromptQueues.add(contextKey);
+    try {
+      while (!isBusy(contextKey)) {
+        const queue = pendingPromptQueues.get(contextKey);
+        const next = queue?.[0];
+        if (!next) {
+          pendingPromptQueues.delete(contextKey);
+          return;
+        }
+
+        if (next.status === "pending") {
+          return;
+        }
+
+        queue.shift();
+        if (queue && queue.length === 0) {
+          pendingPromptQueues.delete(contextKey);
+        }
+        stopQueuedPromptHeartbeat(next);
+
+        if (next.status === "skipped") {
+          await failPromptReactions(promptReactionTargets(next));
+          if (next.afterPrompt) {
+            await next.afterPrompt();
+          }
+          continue;
+        }
+
+        if (!next.input) {
+          if (next.afterPrompt) {
+            await next.afterPrompt();
+          }
+          continue;
+        }
+
+        try {
+          await handleUserPrompt(
+            next.ctx,
+            contextKey,
+            next.chatId,
+            next.session,
+            next.input,
+            next.durableTextPromptIds,
+          );
+          await completePromptReactions(promptReactionTargets(next));
+        } catch {
+          await failPromptReactions(promptReactionTargets(next));
+        } finally {
+          if (next.afterPrompt) {
+            await next.afterPrompt();
+          }
+        }
+      }
+    } finally {
+      drainingPromptQueues.delete(contextKey);
+    }
+  };
+
+  const runOrQueuePrompt = async (
+    ctx: Context,
+    contextKey: TelegramContextKey,
+    chatId: TelegramChatId,
+    session: CodexSessionService,
+    input: CodexPromptInput,
+    options?: { reactionAlreadySet?: boolean; reactionTargets?: PromptReaction[]; durableTextPromptIds?: string[] },
+  ): Promise<void> => {
+    rememberPromptInput(contextKey, input);
+    markDurableForegroundTextPromptIdsScheduled(options?.durableTextPromptIds);
+    const receiptReaction = options?.reactionAlreadySet ? undefined : setReaction(ctx, "👀");
+    const reactionTargets = options?.reactionTargets ?? [{ ctx, receiptReaction }];
+
+    const hasQueuedPrompts = (pendingPromptQueues.get(contextKey)?.length ?? 0) > 0;
+    if (isBusy(contextKey) || hasQueuedPrompts) {
+      enqueuePrompt(contextKey, {
+        ctx,
+        chatId,
+        session,
+        status: "ready",
+        input,
+        durableTextPromptIds: options?.durableTextPromptIds,
+        receiptReaction,
+        reactionTargets,
+      });
+      interruptActivePrompt(contextKey);
+      await drainQueuedPrompts(contextKey);
+      return;
+    }
+
+    try {
+      await handleUserPrompt(ctx, contextKey, chatId, session, input, options?.durableTextPromptIds);
+      await completePromptReactions(reactionTargets);
+    } catch {
+      await failPromptReactions(reactionTargets);
+    }
+  };
+
+  const textCoalesceKey = (contextKey: TelegramContextKey, ctx: Context): string => {
+    return `${contextKey}\u0000${ctx.from?.id ?? "unknown"}`;
+  };
+
+  const formatCoalescedTextInput = (texts: string[]): string => {
+    if (texts.length === 1) {
+      return texts[0] ?? "";
+    }
+
+    return [
+      "Albert sent these Telegram messages consecutively. Treat them as one user turn, in order:",
+      "",
+      ...texts.map((text, index) => `[${index + 1}]\n${text}`),
+    ].join("\n\n");
+  };
+
+  const startTextCoalesceHeartbeat = (key: string): ReturnType<typeof setInterval> => {
+    return setInterval(() => {
+      const pending = pendingTextCoalesces.get(key);
+      if (!pending) {
+        return;
+      }
+      const claims = durableForegroundTextPromptClaimsFor(pending.durableTextPromptIds);
+      if (claims.length === 0) {
+        return;
+      }
+      void foregroundTextQueue.touchClaimedMany(claims).catch((error) => {
+        console.error("Failed to heartbeat durable coalesced foreground text prompt claim:", formatError(error));
+      });
+    }, DURABLE_FOREGROUND_CLAIM_HEARTBEAT_MS);
+  };
+
+  const persistForegroundTextPrompt = async (
+    ctx: Context,
+    contextKey: TelegramContextKey,
+    chatId: TelegramChatId,
+    text: string,
+  ): Promise<DurableForegroundTextPrompt> => {
+    const knownId = durableForegroundTextPromptIdFor(contextKey, ctx);
+    if (knownId && isDurableForegroundTextPromptScheduled(knownId)) {
+      return { id: knownId, inserted: false, claimedForScheduling: false };
+    }
+
+    const result = await foregroundTextQueue.enqueue({
+      contextKey,
+      chatId,
+      fromId: ctx.from?.id,
+      messageId: ctx.message?.message_id,
+      messageThreadId: ctx.message?.message_thread_id,
+      text,
+    });
+    return await claimDurableForegroundTextPromptForScheduling(result.id, result.inserted);
+  };
+
+  const flushTextCoalescedPrompt = async (key: string): Promise<void> => {
+    const pending = pendingTextCoalesces.get(key);
+    if (!pending) {
+      return;
+    }
+
+    clearTimeout(pending.timer);
+    clearInterval(pending.heartbeat);
+    pendingTextCoalesces.delete(key);
+    const input = formatCoalescedTextInput(pending.texts);
+    await runOrQueuePrompt(pending.ctx, pending.contextKey, pending.chatId, pending.session, input, {
+      reactionAlreadySet: true,
+      reactionTargets: pending.reactionTargets,
+      durableTextPromptIds: pending.durableTextPromptIds,
+    });
+  };
+
+  const flushTextCoalesceForSender = async (contextKey: TelegramContextKey, ctx: Context): Promise<void> => {
+    await flushTextCoalescedPrompt(textCoalesceKey(contextKey, ctx));
+  };
+
+  const flushTextCoalescesForContext = async (contextKey: TelegramContextKey): Promise<void> => {
+    const flushes: Promise<void>[] = [];
+    for (const [coalesceKey, pending] of [...pendingTextCoalesces]) {
+      if (pending.contextKey === contextKey) {
+        flushes.push(flushTextCoalescedPrompt(coalesceKey));
+      }
+    }
+    await Promise.all(flushes);
+  };
+
+  const cancelPendingTextCoalescesForContext = async (contextKey: TelegramContextKey): Promise<void> => {
+    const reactionTargets: PromptReaction[] = [];
+    const durableTextPromptIds: string[] = [];
+    for (const [coalesceKey, pending] of pendingTextCoalesces) {
+      if (pending.contextKey !== contextKey) {
+        continue;
+      }
+
+      clearTimeout(pending.timer);
+      clearInterval(pending.heartbeat);
+      pendingTextCoalesces.delete(coalesceKey);
+      reactionTargets.push(...pending.reactionTargets);
+      durableTextPromptIds.push(...pending.durableTextPromptIds);
+    }
+
+    if (reactionTargets.length > 0) {
+      await failPromptReactions(reactionTargets);
+    }
+
+    if (durableTextPromptIds.length > 0) {
+      await releaseDurableForegroundTextPromptIds(
+        durableTextPromptIds,
+        "remove",
+        "Failed to remove durable coalesced foreground text prompts after cancellation:",
+      );
+    }
+  };
+
+  const runOrCoalesceTextPrompt = async (
+    ctx: Context,
+    contextKey: TelegramContextKey,
+    chatId: TelegramChatId,
+    session: CodexSessionService,
+    userText: string,
+    durableTextPrompt: DurableForegroundTextPrompt,
+  ): Promise<void> => {
+    if (!durableTextPrompt.claimedForScheduling) {
+      return;
+    }
+
+    const windowMs = config.telegramTextCoalesceMs;
+    if (windowMs <= 0) {
+      await runOrQueuePrompt(ctx, contextKey, chatId, session, userText, {
+        durableTextPromptIds: [durableTextPrompt.id],
+      });
+      return;
+    }
+
+    const key = textCoalesceKey(contextKey, ctx);
+    const receiptReaction = setReaction(ctx, "👀");
+    const existing = pendingTextCoalesces.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      clearInterval(existing.heartbeat);
+      existing.ctx = ctx;
+      existing.chatId = chatId;
+      existing.session = session;
+      existing.texts.push(userText);
+      existing.durableTextPromptIds.push(durableTextPrompt.id);
+      markDurableForegroundTextPromptIdsScheduled([durableTextPrompt.id]);
+      existing.reactionTargets.push({ ctx, receiptReaction });
+      existing.timer = setTimeout(() => {
+        void flushTextCoalescedPrompt(key).catch((error) => {
+          console.error("Failed to flush coalesced Telegram text prompt:", formatError(error));
+        });
+      }, windowMs);
+      existing.heartbeat = startTextCoalesceHeartbeat(key);
+      interruptActivePrompt(contextKey);
+      return;
+    }
+
+    const pending: PendingTextCoalesce = {
+      contextKey,
+      ctx,
+      chatId,
+      session,
+      texts: [userText],
+      durableTextPromptIds: [durableTextPrompt.id],
+      reactionTargets: [{ ctx, receiptReaction }],
+      timer: setTimeout(() => {
+        void flushTextCoalescedPrompt(key).catch((error) => {
+          console.error("Failed to flush coalesced Telegram text prompt:", formatError(error));
+        });
+      }, windowMs),
+      heartbeat: startTextCoalesceHeartbeat(key),
+    };
+    pendingTextCoalesces.set(key, pending);
+    markDurableForegroundTextPromptIdsScheduled([durableTextPrompt.id]);
+    interruptActivePrompt(contextKey);
+  };
+
   const ensureActiveThread = async (
     ctx: Context,
     contextKey: TelegramContextKey,
@@ -275,6 +1310,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     chatId: TelegramChatId,
     session: CodexSessionService,
     userInput: CodexPromptInput,
+    durableTextPromptIds?: string[],
   ): Promise<void> => {
     const parsed = parseContextKey(contextKey);
     const messageThreadId = parsed.messageThreadId;
@@ -286,12 +1322,18 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const busyState = getBusyState(contextKey);
     busyState.processing = true;
+    busyState.activeSession = session;
+    busyState.abortRequested = false;
+    busyState.supersededByFollowUp = false;
 
     const abortKeyboard = new InlineKeyboard().text("⏹ Abort", `codex_abort:${contextKey}`);
     const toolVerbosity: ToolVerbosity = config.toolVerbosity;
+    const streamAgentResponses = config.streamAgentResponses;
     const toolStates = new Map<string, ToolState>();
     const toolCounts = new Map<string, number>();
     let accumulatedText = "";
+    let completedAgentText = "";
+    let hasCompletedAgentText = false;
     let responseMessageId: number | undefined;
     let responseMessagePromise: Promise<void> | undefined;
     let lastRenderedText = "";
@@ -304,19 +1346,25 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     let lastRenderedPlan = "";
     let planMessageSending = false;
     let lastTurnUsage: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | undefined;
+    let finalizePromise: Promise<string> | undefined;
+    const userVisibleText = visibleUserText(userInput);
+    const durableIds = durableTextPromptIds?.filter((id, index, ids) => ids.indexOf(id) === index) ?? [];
+    const durableClaims = durableForegroundTextPromptClaimsFor(durableIds);
+    let durableTextPromptHandled = durableIds.length === 0;
+    let retryDurableTextPromptDelayMs: number | undefined;
+    const durableClaimHeartbeat =
+      durableClaims.length > 0
+        ? setInterval(() => {
+            void foregroundTextQueue.touchClaimedMany(durableClaims).catch((error) => {
+              console.error("Failed to heartbeat durable foreground text prompt claim:", formatError(error));
+            });
+          }, DURABLE_FOREGROUND_CLAIM_HEARTBEAT_MS)
+        : undefined;
 
     const typingInterval = setInterval(() => {
-      void bot.api
-        .sendChatAction(chatId, "typing", {
-          ...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
-        })
-        .catch(() => {});
+      sendChatActionBestEffort(chatId, "typing", messageThreadId);
     }, TYPING_INTERVAL_MS);
-    void bot.api
-      .sendChatAction(chatId, "typing", {
-        ...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
-      })
-      .catch(() => {});
+    sendChatActionBestEffort(chatId, "typing", messageThreadId);
 
     const stopTyping = (): void => {
       clearInterval(typingInterval);
@@ -330,12 +1378,14 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     };
 
     const renderPreview = (): RenderedChunk => {
-      const previewText = buildStreamingPreview(accumulatedText);
+      const visibleText = stripVisiblePromptGuardEcho(accumulatedText.trim());
+      const previewText = buildStreamingPreview(stripVisibleSourceFooter(userVisibleText, visibleText));
       return renderMarkdownChunkWithinLimit(previewText);
     };
 
     const buildFinalResponseText = (text: string): string => {
-      const trimmedText = text.trim();
+      const visibleText = stripVisiblePromptGuardEcho(text.trim());
+      const trimmedText = stripVisibleSourceFooter(userVisibleText, visibleText);
       const usageLine =
         config.showTurnTokenUsage && lastTurnUsage ? formatTurnUsageLine(lastTurnUsage) : "";
 
@@ -354,6 +1404,13 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
 
       return trimmedText;
+    };
+
+    const finalResponseSourceText = (): string => {
+      if (!streamAgentResponses && hasCompletedAgentText) {
+        return completedAgentText;
+      }
+      return accumulatedText;
     };
 
     const ensureResponseMessage = async (): Promise<void> => {
@@ -447,12 +1504,42 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
 
       try {
-        await bot.api.editMessageReplyMarkup(chatId, responseMessageId, {
-          reply_markup: new InlineKeyboard(),
-        });
+        await withTelegramApiTimeout("Telegram editMessageReplyMarkup", (signal) =>
+          bot.api.editMessageReplyMarkup(chatId, responseMessageId!, {
+            reply_markup: new InlineKeyboard(),
+          }, signal),
+        );
       } catch (error) {
         if (!isMessageNotModifiedError(error)) {
           console.error("Failed to clear Abort button", error);
+        }
+      }
+    };
+
+    const removeInterruptedResponseMessage = async (): Promise<void> => {
+      if (!responseMessageId) {
+        return;
+      }
+
+      const interruptedMessageId = responseMessageId;
+      try {
+        await withTelegramApiTimeout("Telegram deleteMessage", (signal) =>
+          bot.api.deleteMessage(chatId, interruptedMessageId, signal),
+        );
+        responseMessageId = undefined;
+        lastRenderedText = "";
+      } catch (deleteError) {
+        const replacement = renderMarkdownChunkWithinLimit("已收到后续消息，正在按最新内容处理。");
+        try {
+          await safeEditMessage(bot, chatId, interruptedMessageId, replacement.text, {
+            parseMode: replacement.parseMode,
+            fallbackText: replacement.fallbackText,
+            replyMarkup: new InlineKeyboard(),
+          });
+          lastRenderedText = replacement.text;
+        } catch (editError) {
+          console.error("Failed to clear interrupted Telegram response message:", formatError(deleteError));
+          console.error("Failed to replace interrupted Telegram response message:", formatError(editError));
         }
       }
     };
@@ -487,9 +1574,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
     };
 
-    const finalizeResponse = async (): Promise<void> => {
+    const finalizeResponse = async (): Promise<string> => {
       if (finalized) {
-        return;
+        return "";
       }
       finalized = true;
 
@@ -503,7 +1590,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         }
       }
 
-      const finalText = buildFinalResponseText(accumulatedText);
+      const finalText = buildFinalResponseText(finalResponseSourceText());
       if (!finalText) {
         const html = "<b>✅ Done</b>";
         const plainText = "✅ Done";
@@ -514,15 +1601,27 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         } else {
           await safeReply(ctx, html, { fallbackText: plainText });
         }
-        return;
+        return plainText;
       }
 
       await deliverRenderedChunks(splitMarkdownForTelegram(finalText));
+      return finalText;
+    };
+
+    const ensureFinalized = (): Promise<string> => {
+      if (!finalizePromise) {
+        finalizePromise = finalizeResponse();
+      }
+      return finalizePromise;
     };
 
     const callbacks: CodexSessionCallbacks = {
       onTextDelta: (delta: string) => {
         accumulatedText += delta;
+        if (!streamAgentResponses) {
+          return;
+        }
+
         if (!responseMessageId) {
           void ensureResponseMessage()
             .then(() => {
@@ -535,6 +1634,10 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         }
 
         scheduleFlush();
+      },
+      onAgentMessage: (text: string) => {
+        completedAgentText = text;
+        hasCompletedAgentText = true;
       },
       onToolStart: (toolName: string, toolCallId: string) => {
         if (toolVerbosity === "summary") {
@@ -658,7 +1761,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         lastTurnUsage = usage;
       },
       onAgentEnd: () => {
-        void finalizeResponse().catch((error) => {
+        void ensureFinalized().catch((error) => {
           console.error("Failed to finalize Telegram response message", error);
         });
       },
@@ -686,16 +1789,53 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
             ].join("\n"),
           },
         );
+        durableTextPromptHandled = true;
         return;
       }
 
       if (!(await ensureActiveThread(ctx, contextKey, session))) {
+        durableTextPromptHandled = true;
         return;
       }
 
-      await session.prompt(userInput, callbacks);
+      await appendMemoryTranscriptTurn(config, ctx, contextKey, session, "user-raw", userVisibleText).catch((error) => {
+        console.error("Failed to append memory user turn:", error instanceof Error ? error.message : String(error));
+      });
+
+      await waitForCodexPrompt(
+        session,
+        session.prompt(withTelegramReplyStyleGuard(userInput, session.getInfo()), callbacks),
+        config.codexTurnTimeoutMs,
+        {
+          abortGraceMs: config.codexTurnAbortGraceMs,
+          onSettledAfterTimeout: async () => {
+            getBusyState(contextKey).abortRequested = false;
+            await drainQueuedPrompts(contextKey);
+          },
+          onFatalRecovery: recoveryOptions.onFatalRecovery,
+          shouldAbortOnTimeout: () => {
+            const currentBusyState = getBusyState(contextKey);
+            if (currentBusyState.abortRequested) {
+              return false;
+            }
+            currentBusyState.abortRequested = true;
+            return true;
+          },
+        },
+      );
       updateSessionMetadata(contextKey, session);
-      await finalizeResponse();
+      const finalVisibleText = await ensureFinalized();
+      await appendMemoryTranscriptTurn(
+        config,
+        ctx,
+        contextKey,
+        session,
+        "bot-raw",
+        finalVisibleText,
+      ).catch((error) => {
+        console.error("Failed to append memory bot turn:", error instanceof Error ? error.message : String(error));
+      });
+      durableTextPromptHandled = true;
     } catch (error) {
       stopTyping();
       clearFlushTimer();
@@ -709,13 +1849,55 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
       if (finalized) {
         console.error("Codex prompt error after finalization:", formatError(error));
+        try {
+          const finalVisibleText = await ensureFinalized();
+          await appendMemoryTranscriptTurn(
+            config,
+            ctx,
+            contextKey,
+            session,
+            "bot-raw",
+            finalVisibleText,
+          ).catch((appendError) => {
+            console.error(
+              "Failed to append memory bot turn:",
+              appendError instanceof Error ? appendError.message : String(appendError),
+            );
+          });
+          durableTextPromptHandled = true;
+        } catch (finalizeError) {
+          console.error("Finalized Telegram response did not complete after Codex prompt error:", formatError(finalizeError));
+        }
       } else {
+        const suppressInterruptedFailure =
+          (busyState.supersededByFollowUp || hasQueuedFollowUp(contextKey)) &&
+          (isAbortLikeError(error) || error instanceof CodexTurnTimeoutError);
+        if (suppressInterruptedFailure) {
+          durableTextPromptHandled = true;
+          await removeInterruptedResponseMessage();
+          console.error("Codex prompt interrupted by newer Telegram input:", formatError(error));
+          return;
+        }
+
         finalized = true;
 
-        const combinedText = buildFinalResponseText(renderPromptFailure(accumulatedText, error));
+        retryDurableTextPromptDelayMs = codexCapacityRetryDelayMs(error);
+        const shouldPreserveDurablePrompt =
+          error instanceof CodexTurnTimeoutError || retryDurableTextPromptDelayMs !== undefined;
+        durableTextPromptHandled = !shouldPreserveDurablePrompt;
+        const failureSourceText = streamAgentResponses ? accumulatedText : completedAgentText;
+        const combinedText = buildFinalResponseText(renderPromptFailure(failureSourceText, error));
         const chunks = splitMarkdownForTelegram(combinedText);
         try {
           await deliverRenderedChunks(chunks);
+          await appendMemoryTranscriptTurn(config, ctx, contextKey, session, "bot-raw", combinedText).catch(
+            (appendError) => {
+              console.error(
+                "Failed to append memory bot turn:",
+                appendError instanceof Error ? appendError.message : String(appendError),
+              );
+            },
+          );
         } catch (telegramError) {
           console.error("Failed to send error message to Telegram:", telegramError);
         }
@@ -723,7 +1905,37 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     } finally {
       stopTyping();
       clearFlushTimer();
+      if (durableClaimHeartbeat) {
+        clearInterval(durableClaimHeartbeat);
+      }
+      if (durableIds.length > 0) {
+        if (durableTextPromptHandled) {
+          await releaseDurableForegroundTextPromptIds(
+            durableIds,
+            "remove",
+            "Failed to remove durable foreground text prompt:",
+          );
+        } else {
+          await releaseDurableForegroundTextPromptIds(
+            durableIds,
+            "pending",
+            "Failed to mark durable foreground text prompt pending:",
+            retryDurableTextPromptDelayMs !== undefined
+              ? { nextAttemptAt: Date.now() + retryDurableTextPromptDelayMs }
+              : undefined,
+          );
+          if (retryDurableTextPromptDelayMs !== undefined) {
+            scheduleDurableForegroundRetryReplay(Date.now() + retryDurableTextPromptDelayMs);
+          }
+        }
+      }
       busyState.processing = false;
+      busyState.activeSession = undefined;
+      if (!session.isProcessing()) {
+        busyState.abortRequested = false;
+      }
+      busyState.supersededByFollowUp = false;
+      await drainQueuedPrompts(contextKey);
     }
   };
 
@@ -739,18 +1951,16 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    await ctx.api
-      .sendChatAction(chatId, "upload_document", {
-        ...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
-      })
-      .catch(() => {});
+    sendChatActionBestEffort(chatId, "upload_document", messageThreadId);
 
     let failedCount = 0;
     for (const artifact of artifacts) {
       try {
-        await ctx.api.sendDocument(chatId, new InputFile(artifact.localPath, artifact.name), {
-          ...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
-        });
+        await withTelegramApiTimeout("Telegram sendDocument", (signal) =>
+          ctx.api.sendDocument(chatId, new InputFile(artifact.localPath, artifact.name), {
+            ...(messageThreadId ? { message_thread_id: messageThreadId } : {}),
+          }, signal),
+        );
       } catch (error) {
         failedCount += 1;
         console.error(`Failed to send artifact ${artifact.name}:`, error);
@@ -765,7 +1975,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
   bot.use(async (ctx, next) => {
     const fromId = ctx.from?.id;
-    if (!fromId || !config.telegramAllowedUserIdSet.has(fromId)) {
+    const authorized = Boolean(fromId && config.telegramAllowedUserIdSet.has(fromId));
+    console.log(formatTelegramIngressAuditLine(ctx, authorized));
+    if (!authorized) {
       if (ctx.callbackQuery) {
         await ctx.answerCallbackQuery({ text: "Unauthorized" }).catch(() => {});
       } else if (ctx.chat) {
@@ -833,6 +2045,8 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   });
 
   bot.command("login", async (ctx) => {
+    await waitForForegroundReplayScheduling();
+
     if (!ctx.chat) {
       return;
     }
@@ -878,6 +2092,8 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   });
 
   bot.command("logout", async (ctx) => {
+    await waitForForegroundReplayScheduling();
+
     if (!ctx.chat) {
       return;
     }
@@ -942,7 +2158,26 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    const backends = await getAvailableBackends().catch(() => []);
+    let status: Awaited<ReturnType<typeof getTranscriptionBackendStatus>> | null = null;
+    let statusError: unknown;
+    try {
+      status = await getTranscriptionBackendStatus();
+    } catch (error) {
+      statusError = error;
+    }
+
+    if (statusError) {
+      await safeReply(
+        ctx,
+        `<b>Voice transcription configuration error:</b>\n${escapeHTML(friendlyErrorText(statusError))}`,
+        {
+          fallbackText: `Voice transcription configuration error:\n${friendlyErrorText(statusError)}`,
+        },
+      );
+      return;
+    }
+
+    const backends = status?.available ?? [];
 
     if (backends.length === 0) {
       await safeReply(
@@ -950,15 +2185,15 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         [
           "<b>Voice transcription is not available.</b>",
           "",
-          "Install <code>parakeet-coreml</code> + ffmpeg, or set <code>OPENAI_API_KEY</code>.",
-          "<i>Note: voice transcription uses OPENAI_API_KEY, not CODEX_API_KEY.</i>",
+          "Set <code>VOICE_TRANSCRIPTION_BACKEND=qwen</code> with <code>QWEN_ASR_SOCKET</code>, install <code>parakeet-coreml</code> + ffmpeg, or set <code>OPENAI_API_KEY</code>.",
+          "<i>Note: voice transcription is separate from CODEX_API_KEY.</i>",
         ].join("\n"),
         {
           fallbackText: [
             "Voice transcription is not available.",
             "",
-            "Install parakeet-coreml + ffmpeg, or set OPENAI_API_KEY.",
-            "Note: voice transcription uses OPENAI_API_KEY, not CODEX_API_KEY.",
+            "Set VOICE_TRANSCRIPTION_BACKEND=qwen with QWEN_ASR_SOCKET, install parakeet-coreml + ffmpeg, or set OPENAI_API_KEY.",
+            "Note: voice transcription is separate from CODEX_API_KEY.",
           ].join("\n"),
         },
       );
@@ -966,9 +2201,23 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     const joined = backends.join(" + ");
-    await safeReply(ctx, `<b>Voice backends:</b> <code>${escapeHTML(joined)}</code>`, {
-      fallbackText: `Voice backends: ${joined}`,
-    });
+    const active = status?.active ?? `${status?.requested ?? "unknown"} (not available)`;
+    const requested = status?.requested ?? "unknown";
+    await safeReply(
+      ctx,
+      [
+        `<b>Active backend:</b> <code>${escapeHTML(active)}</code>`,
+        `<b>Requested:</b> <code>${escapeHTML(requested)}</code>`,
+        `<b>Available:</b> <code>${escapeHTML(joined)}</code>`,
+      ].join("\n"),
+      {
+        fallbackText: [
+          `Active backend: ${active}`,
+          `Requested: ${requested}`,
+          `Available: ${joined}`,
+        ].join("\n"),
+      },
+    );
   });
 
   bot.command("new", async (ctx) => {
@@ -1028,8 +2277,9 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    const { session } = contextSession;
+    const { contextKey, session } = contextSession;
     try {
+      await cancelPendingTextCoalescesForContext(contextKey);
       await session.abort();
       await safeReply(ctx, escapeHTML("Aborted current operation"), {
         fallbackText: "Aborted current operation",
@@ -1066,12 +2316,12 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    await setReaction(ctx, "👀");
+    const receiptReaction = setReaction(ctx, "👀");
     try {
       await handleUserPrompt(ctx, contextKey, chatId, session, cached);
-      await setReaction(ctx, "👍");
+      await completeReaction(ctx, receiptReaction);
     } catch {
-      await clearReaction(ctx);
+      await failReaction(ctx, receiptReaction);
     }
   });
 
@@ -1477,6 +2727,8 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   handlePageCallback(/^effort_page_(\d+)$/, "effort", pendingEffortButtons, "Expired, run /effort again");
 
   bot.callbackQuery(/^codex_abort:(.+)$/, async (ctx) => {
+    await waitForForegroundReplayScheduling();
+
     const contextKey = ctx.match?.[1];
     if (!contextKey) {
       await ctx.answerCallbackQuery();
@@ -1490,6 +2742,7 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     }
 
     await ctx.answerCallbackQuery({ text: "Aborting..." });
+    await cancelPendingTextCoalescesForContext(contextKey);
     await session.abort();
   });
 
@@ -1863,6 +3116,11 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
+    if (isBusy(contextKey)) {
+      await ctx.answerCallbackQuery({ text: "Wait for the current prompt to finish" });
+      return;
+    }
+
     await ctx.answerCallbackQuery({ text: `Effort set to ${effort}` });
     pendingEffortButtons.delete(contextKey);
     session.setReasoningEffort(effort);
@@ -1874,8 +3132,8 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
   });
 
   bot.on("message:text", async (ctx) => {
-    const contextSession = await getContextSession(ctx);
-    if (!contextSession) {
+    const contextKey = contextKeyFromCtx(ctx);
+    if (!contextKey) {
       return;
     }
 
@@ -1884,18 +3142,36 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    const { contextKey, session } = contextSession;
-    lastPromptInput.set(contextKey, userText);
-    await setReaction(ctx, "👀");
+    let durableTextPrompt = await persistForegroundTextPrompt(ctx, contextKey, ctx.chat.id, userText);
+    if (!durableTextPrompt.claimedForScheduling) {
+      await waitForForegroundReplayScheduling();
+      await waitForDurableForegroundTextPromptRelease(durableTextPrompt.id);
+      durableTextPrompt = await claimDurableForegroundTextPromptForScheduling(
+        durableTextPrompt.id,
+        durableTextPrompt.inserted,
+      );
+      if (!durableTextPrompt.claimedForScheduling) {
+        return;
+      }
+    } else {
+      await waitForForegroundReplayScheduling();
+    }
     try {
-      await handleUserPrompt(ctx, contextKey, ctx.chat.id, session, userText);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
+      const session = await registry.getOrCreate(contextKey);
+      await runOrCoalesceTextPrompt(ctx, contextKey, ctx.chat.id, session, userText, durableTextPrompt);
+    } catch (error) {
+      await releaseDurableForegroundTextPromptIds(
+        [durableTextPrompt.id],
+        "pending",
+        "Failed to release durable foreground text prompt after scheduling failure:",
+      );
+      throw error;
     }
   });
 
   bot.on(["message:voice", "message:audio"], async (ctx) => {
+    await waitForForegroundReplayScheduling();
+
     const contextSession = await getContextSession(ctx);
     if (!contextSession) {
       return;
@@ -1903,68 +3179,57 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const { contextKey, session } = contextSession;
     const chatId = ctx.chat.id;
-    if (isBusy(contextKey)) {
-      await sendBusyReply(ctx);
-      return;
-    }
 
     const fileId = ctx.message.voice?.file_id ?? ctx.message.audio?.file_id;
     if (!fileId) {
       return;
     }
 
-    const busyState = getBusyState(contextKey);
-    busyState.transcribing = true;
+    await flushTextCoalescesForContext(contextKey);
+
+    const receiptReaction = setReaction(ctx, "👀");
+    const queuedPrompt = enqueuePrompt(contextKey, { ctx, chatId, session, status: "pending", receiptReaction });
+    const stopTranscribing = startTranscribing(contextKey);
     let tempFilePath: string | undefined;
-    let transcript: string | undefined;
+    const messageThreadId = parseContextKey(contextKey).messageThreadId;
 
     try {
-      await ctx.api.sendChatAction(chatId, "typing");
-      tempFilePath = await downloadTelegramFile(ctx.api, config.telegramBotToken, fileId);
+      const result = await sendRepeatingChatAction(chatId, "typing", async () => {
+        tempFilePath = await downloadTelegramFile(ctx.api, config.telegramBotToken, fileId);
+        return await transcribeAudio(tempFilePath);
+      }, messageThreadId);
 
-      const result = await transcribeAudio(tempFilePath);
-      transcript = result.text.trim();
+      const transcript = result.text.trim();
       if (!transcript) {
-        await safeReply(ctx, escapeHTML("Transcription was empty. Please try again or send text instead."), {
+        queuedPrompt.status = "skipped";
+        void safeReply(ctx, escapeHTML("Transcription was empty. Please try again or send text instead."), {
           fallbackText: "Transcription was empty. Please try again or send text instead.",
-        });
+        }).catch(() => {});
         return;
       }
 
-      const preview = trimLine(transcript.replace(/\s+/g, " "), 100);
-      await safeReply(
-        ctx,
-        `🎙️ <b>Transcribed:</b> ${escapeHTML(preview)} <i>(via ${escapeHTML(result.backend)})</i>`,
-        { fallbackText: `🎙️ Transcribed: ${preview} (via ${result.backend})` },
-      );
+      queuedPrompt.status = "ready";
+      queuedPrompt.input = transcript;
+      rememberPromptInput(contextKey, transcript);
     } catch (error) {
-      const note = "Note: voice transcription uses OPENAI_API_KEY, not CODEX_API_KEY.";
-      await safeReply(ctx, `<b>Transcription failed:</b>\n${escapeHTML(friendlyErrorText(error))}\n\n<i>${escapeHTML(note)}</i>`, {
+      queuedPrompt.status = "skipped";
+      const note = "Note: voice transcription is separate from CODEX_API_KEY.";
+      void safeReply(ctx, `<b>Transcription failed:</b>\n${escapeHTML(friendlyErrorText(error))}\n\n<i>${escapeHTML(note)}</i>`, {
         fallbackText: `Transcription failed:\n${friendlyErrorText(error)}\n\n${note}`,
-      });
+      }).catch(() => {});
       return;
     } finally {
-      busyState.transcribing = false;
+      stopTranscribing();
       if (tempFilePath) {
         await unlink(tempFilePath).catch(() => {});
       }
-    }
-
-    if (!transcript) {
-      return;
-    }
-
-    lastPromptInput.set(contextKey, transcript);
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, transcript);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
+      await drainQueuedPrompts(contextKey);
     }
   });
 
   bot.on("message:photo", async (ctx) => {
+    await waitForForegroundReplayScheduling();
+
     const contextSession = await getContextSession(ctx);
     if (!contextSession) {
       return;
@@ -1972,10 +3237,6 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const { contextKey, session } = contextSession;
     const chatId = ctx.chat.id;
-    if (isBusy(contextKey)) {
-      await sendBusyReply(ctx);
-      return;
-    }
 
     const photos = ctx.message.photo;
     const photo = photos[photos.length - 1];
@@ -1983,43 +3244,44 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    const busyState = getBusyState(contextKey);
-    busyState.transcribing = true;
+    await flushTextCoalescesForContext(contextKey);
+
+    const receiptReaction = setReaction(ctx, "👀");
+    const queuedPrompt = enqueuePrompt(contextKey, { ctx, chatId, session, status: "pending", receiptReaction });
+    const stopTranscribing = startTranscribing(contextKey);
     let tempFilePath: string | undefined;
 
     try {
-      await ctx.api.sendChatAction(chatId, "upload_photo");
+      sendChatActionBestEffort(chatId, "upload_photo");
       tempFilePath = await downloadTelegramFile(ctx.api, config.telegramBotToken, photo.file_id, 20 * 1024 * 1024);
     } catch (error) {
-      await safeReply(ctx, `<b>Failed to download photo:</b> ${escapeHTML(friendlyErrorText(error))}`, {
+      queuedPrompt.status = "skipped";
+      void safeReply(ctx, `<b>Failed to download photo:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to download photo: ${friendlyErrorText(error)}`,
-      });
+      }).catch(() => {});
       return;
     } finally {
-      busyState.transcribing = false;
-      if (!tempFilePath) {
-        // Download failed — nothing to clean up further
-      }
+      stopTranscribing();
+      await drainQueuedPrompts(contextKey);
     }
 
     const caption = ctx.message.caption?.trim();
     const promptInput: { text?: string; imagePaths: string[] } = { imagePaths: [tempFilePath] };
     if (caption) {
       promptInput.text = caption;
-      lastPromptInput.set(contextKey, caption);
     }
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    } finally {
+    rememberPromptInput(contextKey, promptInput);
+    queuedPrompt.status = "ready";
+    queuedPrompt.input = promptInput;
+    queuedPrompt.afterPrompt = async () => {
       await unlink(tempFilePath).catch(() => {});
-    }
+    };
+    await drainQueuedPrompts(contextKey);
   });
 
   bot.on("message:document", async (ctx) => {
+    await waitForForegroundReplayScheduling();
+
     const contextSession = await getContextSession(ctx);
     if (!contextSession) {
       return;
@@ -2027,10 +3289,6 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
 
     const { contextKey, session } = contextSession;
     const chatId = ctx.chat.id;
-    if (isBusy(contextKey)) {
-      await sendBusyReply(ctx);
-      return;
-    }
 
     const doc = ctx.message.document;
     if (!doc) {
@@ -2046,20 +3304,25 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       return;
     }
 
-    const busyState = getBusyState(contextKey);
-    busyState.transcribing = true;
+    await flushTextCoalescesForContext(contextKey);
+
+    const receiptReaction = setReaction(ctx, "👀");
+    const queuedPrompt = enqueuePrompt(contextKey, { ctx, chatId, session, status: "pending", receiptReaction });
+    const stopTranscribing = startTranscribing(contextKey);
     let tempFilePath: string | undefined;
 
     try {
-      await ctx.api.sendChatAction(chatId, "typing");
+      sendChatActionBestEffort(chatId, "typing");
       tempFilePath = await downloadTelegramFile(ctx.api, config.telegramBotToken, doc.file_id, config.maxFileSize);
     } catch (error) {
-      await safeReply(ctx, `<b>Failed to download file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
+      queuedPrompt.status = "skipped";
+      void safeReply(ctx, `<b>Failed to download file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to download file: ${friendlyErrorText(error)}`,
-      });
+      }).catch(() => {});
       return;
     } finally {
-      busyState.transcribing = false;
+      stopTranscribing();
+      await drainQueuedPrompts(contextKey);
     }
 
     const turnId = randomUUID().slice(0, 12);
@@ -2076,9 +3339,11 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         maxFileSize: config.maxFileSize,
       });
     } catch (error) {
-      await safeReply(ctx, `<b>Failed to stage file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
+      queuedPrompt.status = "skipped";
+      void safeReply(ctx, `<b>Failed to stage file:</b> ${escapeHTML(friendlyErrorText(error))}`, {
         fallbackText: `Failed to stage file: ${friendlyErrorText(error)}`,
-      });
+      }).catch(() => {});
+      await drainQueuedPrompts(contextKey);
       return;
     } finally {
       if (tempFilePath) {
@@ -2086,15 +3351,25 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
       }
     }
 
-    await safeReply(ctx, `📎 <b>Received:</b> <code>${escapeHTML(stagedFile.safeName)}</code>`, {
+    void safeReply(ctx, `📎 <b>Received:</b> <code>${escapeHTML(stagedFile.safeName)}</code>`, {
       fallbackText: `📎 Received: ${stagedFile.safeName}`,
-    });
+    }).catch(() => {});
 
-    // Keep typing visible during the gap between staging and prompt execution
-    await ctx.api.sendChatAction(chatId, "typing").catch(() => {});
+    // Keep typing visible during the gap between staging and prompt execution.
+    sendChatActionBestEffort(chatId, "typing");
 
     const outDir = outboxPath(workspace, turnId);
-    await ensureOutDir(outDir);
+    try {
+      await ensureOutDir(outDir);
+    } catch (error) {
+      queuedPrompt.status = "skipped";
+      void safeReply(ctx, `<b>Failed to prepare output folder:</b> ${escapeHTML(friendlyErrorText(error))}`, {
+        fallbackText: `Failed to prepare output folder: ${friendlyErrorText(error)}`,
+      }).catch(() => {});
+      await cleanupInbox(workspace, turnId).catch(() => {});
+      await drainQueuedPrompts(contextKey);
+      return;
+    }
 
     const promptInput: CodexPromptInput = {
       stagedFileInstructions: buildFileInstructions([stagedFile], outDir),
@@ -2102,16 +3377,12 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
     const caption = ctx.message.caption?.trim();
     if (caption) {
       promptInput.text = caption;
-      lastPromptInput.set(contextKey, caption);
     }
+    rememberPromptInput(contextKey, promptInput);
 
-    await setReaction(ctx, "👀");
-    try {
-      await handleUserPrompt(ctx, contextKey, chatId, session, promptInput);
-      await setReaction(ctx, "👍");
-    } catch {
-      await clearReaction(ctx);
-    } finally {
+    queuedPrompt.status = "ready";
+    queuedPrompt.input = promptInput;
+    queuedPrompt.afterPrompt = async () => {
       try {
         await deliverArtifacts(ctx, chatId, outDir, parseContextKey(contextKey).messageThreadId);
       } catch (artifactError) {
@@ -2120,7 +3391,152 @@ export function createBot(config: TeleCodexConfig, registry: SessionRegistry): B
         await cleanupInbox(workspace, turnId);
         // TODO: prune old outbox turn folders by age or count to avoid unbounded growth
       }
+    };
+    await drainQueuedPrompts(contextKey);
+  });
+
+  const canCoalesceForegroundTextReplay = (
+    previous: ForegroundTextPromptEntry,
+    next: ForegroundTextPromptEntry,
+  ): boolean => {
+    if (config.telegramTextCoalesceMs <= 0) {
+      return false;
     }
+    return (
+      previous.contextKey === next.contextKey &&
+      previous.chatId === next.chatId &&
+      previous.fromId !== undefined &&
+      previous.fromId === next.fromId &&
+      next.createdAt - previous.createdAt <= config.telegramTextCoalesceMs
+    );
+  };
+
+  const groupClaimedForegroundTextReplays = (
+    items: ClaimedForegroundTextReplay[],
+  ): ClaimedForegroundTextReplay[][] => {
+    const openGroupsByBucket = new Map<string, ClaimedForegroundTextReplay[]>();
+    const openBucketsByContext = new Map<string, Set<string>>();
+    const allGroups: ClaimedForegroundTextReplay[][] = [];
+    for (const item of items) {
+      const bucketKey = `${item.entry.contextKey}\u0000${item.entry.fromId ?? "unknown"}`;
+      const contextOpenBuckets = openBucketsByContext.get(item.entry.contextKey) ?? new Set<string>();
+      if (!openBucketsByContext.has(item.entry.contextKey)) {
+        openBucketsByContext.set(item.entry.contextKey, contextOpenBuckets);
+      }
+
+      for (const openBucketKey of contextOpenBuckets) {
+        if (openBucketKey !== bucketKey) {
+          openGroupsByBucket.delete(openBucketKey);
+        }
+      }
+      contextOpenBuckets.clear();
+      contextOpenBuckets.add(bucketKey);
+
+      const lastGroup = openGroupsByBucket.get(bucketKey);
+      const lastItem = lastGroup?.[lastGroup.length - 1];
+      if (lastItem && canCoalesceForegroundTextReplay(lastItem.entry, item.entry)) {
+        lastGroup.push(item);
+      } else {
+        const group = [item];
+        openGroupsByBucket.set(bucketKey, group);
+        allGroups.push(group);
+      }
+    }
+    return allGroups;
+  };
+
+  const replayForegroundTextPrompts = async (): Promise<void> => {
+    const claimedReplays: ClaimedForegroundTextReplay[] = [];
+    const enqueuedReplayDurableTextPromptIds = new Set<string>();
+    const contextsToDrain = new Set<TelegramContextKey>();
+
+    try {
+      const entries = await foregroundTextQueue.list();
+      for (const entry of entries) {
+        if (entry.fromId === undefined || !config.telegramAllowedUserIdSet.has(entry.fromId)) {
+          await foregroundTextQueue.remove(entry.id);
+          continue;
+        }
+
+        const durableTextPrompt = await claimDurableForegroundTextPromptForScheduling(entry.id, false);
+        if (!durableTextPrompt.claimedForScheduling) {
+          continue;
+        }
+
+        claimedReplays.push({ entry, durableTextPrompt });
+      }
+
+      for (const group of groupClaimedForegroundTextReplays(claimedReplays)) {
+        const first = group[0];
+        const last = group[group.length - 1];
+        if (!first || !last) {
+          continue;
+        }
+
+        const durableTextPromptIds = group.map((item) => item.durableTextPrompt.id);
+        const input = formatCoalescedTextInput(group.map((item) => item.entry.text));
+
+        try {
+          const session = await registry.getOrCreate(first.entry.contextKey);
+          const replayCtx = {
+            api: bot.api,
+            chat: { id: last.entry.chatId, type: "private" },
+            from: last.entry.fromId !== undefined ? { id: last.entry.fromId } : undefined,
+            message: {
+              message_id: last.entry.messageId ?? 0,
+              text: input,
+              ...(last.entry.messageThreadId ? { message_thread_id: last.entry.messageThreadId } : {}),
+            },
+          } as unknown as Context;
+          enqueuePrompt(first.entry.contextKey, {
+            ctx: replayCtx,
+            chatId: last.entry.chatId,
+            session,
+            status: "ready",
+            input,
+            durableTextPromptIds,
+            reactionTargets: [],
+          });
+          for (const durableTextPromptId of durableTextPromptIds) {
+            enqueuedReplayDurableTextPromptIds.add(durableTextPromptId);
+          }
+          contextsToDrain.add(first.entry.contextKey);
+        } catch (error) {
+          await releaseDurableForegroundTextPromptIds(
+            durableTextPromptIds,
+            "pending",
+            "Failed to release durable foreground text prompt after replay scheduling failure:",
+          );
+          scheduleDurableForegroundRetryReplay(Date.now() + DURABLE_FOREGROUND_REPLAY_FAILURE_RETRY_MS);
+          console.error("Failed to schedule durable foreground text prompt replay:", formatError(error));
+        }
+      }
+
+      for (const contextKey of contextsToDrain) {
+        void drainQueuedPrompts(contextKey).catch((error) => {
+          console.error("Failed to drain replayed durable foreground text prompts:", formatError(error));
+        });
+      }
+    } catch (error) {
+      const claimedButNotEnqueuedIds = claimedReplays
+        .map((item) => item.durableTextPrompt.id)
+        .filter((id) => !enqueuedReplayDurableTextPromptIds.has(id));
+      await releaseDurableForegroundTextPromptIds(
+        claimedButNotEnqueuedIds,
+        "pending",
+        "Failed to release claimed durable foreground text prompts after replay abort:",
+      );
+      if (claimedButNotEnqueuedIds.length > 0) {
+        scheduleDurableForegroundRetryReplay(Date.now() + DURABLE_FOREGROUND_REPLAY_FAILURE_RETRY_MS);
+      }
+      throw error;
+    } finally {
+      await scheduleNextDurableForegroundRetryFromQueue();
+    }
+  };
+
+  foregroundReplayScheduling = replayForegroundTextPrompts().catch((error) => {
+    console.error("Failed to replay durable foreground text prompts:", formatError(error));
   });
 
   bot.catch((error) => {
@@ -2163,6 +3579,8 @@ function renderSessionInfoPlain(info: CodexSessionInfo): string {
       : undefined,
     info.model ? `Model: ${info.model}` : undefined,
     info.reasoningEffort ? `Reasoning effort: ${info.reasoningEffort}` : undefined,
+    info.nextModel ? `Next model: ${info.nextModel}` : undefined,
+    info.nextReasoningEffort ? `Next reasoning effort: ${info.nextReasoningEffort}` : undefined,
     info.sessionTokens ? formatSessionTokensPlain(info.sessionTokens) : undefined,
   ]
     .filter((line): line is string => Boolean(line))
@@ -2180,6 +3598,10 @@ function renderSessionInfoHTML(info: CodexSessionInfo): string {
       : undefined,
     info.model ? `<b>Model:</b> <code>${escapeHTML(info.model)}</code>` : undefined,
     info.reasoningEffort ? `<b>Reasoning effort:</b> <code>${escapeHTML(info.reasoningEffort)}</code>` : undefined,
+    info.nextModel ? `<b>Next model:</b> <code>${escapeHTML(info.nextModel)}</code>` : undefined,
+    info.nextReasoningEffort
+      ? `<b>Next reasoning effort:</b> <code>${escapeHTML(info.nextReasoningEffort)}</code>`
+      : undefined,
     info.sessionTokens ? `<b>Session tokens:</b> <code>${escapeHTML(formatSessionTokensValue(info.sessionTokens))}</code>` : undefined,
   ]
     .filter((line): line is string => Boolean(line))
@@ -2329,17 +3751,21 @@ async function sendTextMessage(
   const parseMode = Object.prototype.hasOwnProperty.call(options, "parseMode") ? options.parseMode : "HTML";
 
   try {
-    return await api.sendMessage(chatId, text, {
-      ...(parseMode ? { parse_mode: parseMode } : {}),
-      ...(options.messageThreadId ? { message_thread_id: options.messageThreadId } : {}),
-      reply_markup: options.replyMarkup,
-    });
-  } catch (error) {
-    if (parseMode && options.fallbackText !== undefined && isTelegramParseError(error)) {
-      return await api.sendMessage(chatId, options.fallbackText, {
+    return await withTelegramApiTimeout("Telegram sendMessage", (signal) =>
+      api.sendMessage(chatId, text, {
+        ...(parseMode ? { parse_mode: parseMode } : {}),
         ...(options.messageThreadId ? { message_thread_id: options.messageThreadId } : {}),
         reply_markup: options.replyMarkup,
-      });
+      }, signal),
+    );
+  } catch (error) {
+    if (parseMode && options.fallbackText !== undefined && isTelegramParseError(error)) {
+      return await withTelegramApiTimeout("Telegram sendMessage fallback", (signal) =>
+        api.sendMessage(chatId, options.fallbackText!, {
+          ...(options.messageThreadId ? { message_thread_id: options.messageThreadId } : {}),
+          reply_markup: options.replyMarkup,
+        }, signal),
+      );
     }
     throw error;
   }
@@ -2355,24 +3781,33 @@ async function safeEditMessage(
   const parseMode = Object.prototype.hasOwnProperty.call(options, "parseMode") ? options.parseMode : "HTML";
 
   try {
-    await bot.api.editMessageText(chatId, messageId, text, {
-      ...(parseMode ? { parse_mode: parseMode } : {}),
-      reply_markup: options.replyMarkup,
-    });
+    await withTelegramApiTimeout("Telegram editMessageText", (signal) =>
+      bot.api.editMessageText(chatId, messageId, text, {
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+        reply_markup: options.replyMarkup,
+      }, signal),
+    );
   } catch (error) {
     if (isMessageNotModifiedError(error)) {
       return;
     }
 
     if (parseMode && options.fallbackText !== undefined && isTelegramParseError(error)) {
-      await bot.api.editMessageText(chatId, messageId, options.fallbackText, {
-        reply_markup: options.replyMarkup,
-      });
+      await withTelegramApiTimeout("Telegram editMessageText fallback", (signal) =>
+        bot.api.editMessageText(chatId, messageId, options.fallbackText!, {
+          reply_markup: options.replyMarkup,
+        }, signal),
+      );
       return;
     }
 
     throw error;
   }
+}
+
+async function withTelegramApiTimeout<T>(label: string, task: (signal: TelegramAbortSignal) => Promise<T>): Promise<T> {
+  const timeoutMs = getPositiveIntegerEnv("TELEGRAM_API_CALL_TIMEOUT_MS", DEFAULT_TELEGRAM_API_CALL_TIMEOUT_MS);
+  return await withTelegramAbortTimeout(timeoutMs, label, task);
 }
 
 async function downloadTelegramFile(
@@ -2381,11 +3816,17 @@ async function downloadTelegramFile(
   fileId: string,
   maxBytes = MAX_AUDIO_FILE_SIZE,
 ): Promise<string> {
-  const file = await api.getFile(fileId);
+  const timeoutMs = getPositiveIntegerEnv(
+    "TELEGRAM_FILE_DOWNLOAD_TIMEOUT_MS",
+    DEFAULT_TELEGRAM_FILE_DOWNLOAD_TIMEOUT_MS,
+  );
+  const file = await withTelegramAbortTimeout(timeoutMs, "Telegram file download", async (signal) => {
+    return await api.getFile(fileId, signal);
+  });
+
   if (!file.file_path) {
     throw new Error("Telegram did not return a file path");
   }
-
   if (file.file_size && file.file_size > maxBytes) {
     throw new Error(
       `Telegram file too large (${Math.round(file.file_size / 1024 / 1024)} MB, max ${Math.round(maxBytes / 1024 / 1024)} MB)`,
@@ -2393,16 +3834,86 @@ async function downloadTelegramFile(
   }
 
   const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to download Telegram file: ${response.status}`);
-  }
-
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const buffer = await withAbortTimeout(timeoutMs, "Telegram file download", async (signal) => {
+    const response = await fetch(url, { signal });
+    if (!response.ok) {
+      throw new Error(`Failed to download Telegram file: ${response.status}`);
+    }
+    return Buffer.from(await response.arrayBuffer());
+  });
   const extension = path.extname(file.file_path) || ".bin";
   const tempPath = path.join(tmpdir(), `telecodex-file-${randomUUID()}${extension}`);
   await writeFile(tempPath, buffer);
   return tempPath;
+}
+
+async function withAbortTimeout<T>(
+  timeoutMs: number,
+  label: string,
+  task: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([task(controller.signal), timeoutPromise]);
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(`${label} timed out after ${timeoutMs}ms`);
+    }
+    throw error;
+  } finally {
+    if (timeout) {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+async function withTelegramAbortTimeout<T>(
+  timeoutMs: number,
+  label: string,
+  task: (signal: TelegramAbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new TelegramAbortController();
+  let timedOut = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([task(controller.signal), timeoutPromise]);
+  } catch (error) {
+    if (timedOut) {
+      throw new Error(`${label} timed out after ${timeoutMs}ms`);
+    }
+    throw error;
+  } finally {
+    if (timeout) {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+function getPositiveIntegerEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
 function splitTelegramText(text: string): string[] {
@@ -2591,9 +4102,13 @@ function isTelegramParseError(error: unknown): boolean {
   );
 }
 
-function renderPromptFailure(accumulatedText: string, error: unknown): string {
+function renderPromptFailure(_accumulatedText: string, error: unknown): string {
   const message = friendlyErrorText(error);
-  return accumulatedText.trim() ? `${accumulatedText.trim()}\n\n⚠️ ${message}` : `⚠️ ${message}`;
+  return `⚠️ ${message}`;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  return /AbortError|aborted|operation was aborted/i.test(formatError(error));
 }
 
 function formatError(error: unknown): string {

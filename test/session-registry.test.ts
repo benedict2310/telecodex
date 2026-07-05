@@ -30,6 +30,8 @@ const mockSessionState = vi.hoisted(() => {
       workspace: string;
       model?: string;
       reasoningEffort?: string;
+      nextModel?: string;
+      nextReasoningEffort?: string;
       launchProfileId: string;
       launchProfileLabel: string;
       launchProfileBehavior: string;
@@ -108,9 +110,21 @@ describe("SessionRegistry", () => {
     defaultLaunchProfileId: "default",
     enableUnsafeLaunchProfiles: false,
     toolVerbosity: "summary",
+    streamAgentResponses: true,
     showTurnTokenUsage: false,
     enableTelegramLogin: true,
     enableTelegramReactions: false,
+    mailboxBridge: {
+      enabled: false,
+      persona: undefined,
+      personasRoot: "/Users/albert/personas",
+      contextKey: undefined,
+      launchProfileId: undefined,
+      pollMs: 500,
+      fullScanMs: 10_000,
+      autoReply: false,
+      maxMessagesPerTick: 1,
+    },
     ...overrides,
   });
 
@@ -146,6 +160,8 @@ describe("SessionRegistry", () => {
       workspace?: string;
       model?: string;
       reasoningEffort?: string;
+      nextModel?: string;
+      nextReasoningEffort?: string;
       launchProfileId?: string;
       resumeThreadId?: string;
     }) =>
@@ -154,6 +170,8 @@ describe("SessionRegistry", () => {
         workspace: options?.workspace ?? config.workspace,
         model: options?.model ?? config.codexModel,
         reasoningEffort: options?.reasoningEffort,
+        nextModel: options?.nextModel,
+        nextReasoningEffort: options?.nextReasoningEffort,
         launchProfileId: options?.launchProfileId ?? config.defaultLaunchProfileId,
         launchProfileLabel: options?.launchProfileId === "readonly" ? "Read Only" : "Default",
         launchProfileBehavior: options?.launchProfileId === "readonly" ? "read-only / never" : "workspace-write / never",
@@ -172,6 +190,102 @@ describe("SessionRegistry", () => {
 
     expect(first).toBe(second);
     expect(mockSessionState.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces concurrent creation for the same new context key", async () => {
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    mockSessionState.create.mockImplementationOnce(async (config: TeleCodexConfig) => {
+      await createGate;
+      return createMockSession({
+        threadId: null,
+        workspace: config.workspace,
+        model: config.codexModel,
+        launchProfileId: config.defaultLaunchProfileId,
+        launchProfileLabel: "Default",
+        launchProfileBehavior: "workspace-write / never",
+        sandboxMode: "workspace-write",
+        approvalPolicy: "never",
+        unsafeLaunch: false,
+      });
+    });
+    const registry = new SessionRegistry(createConfig());
+
+    const firstPromise = registry.getOrCreate("123");
+    const secondPromise = registry.getOrCreate("123");
+    releaseCreate();
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    expect(first).toBe(second);
+    expect(mockSessionState.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resurrect a context when pending session creation resolves after remove", async () => {
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    mockSessionState.create.mockImplementationOnce(async (config: TeleCodexConfig) => {
+      await createGate;
+      return createMockSession({
+        threadId: null,
+        workspace: config.workspace,
+        model: config.codexModel,
+        launchProfileId: config.defaultLaunchProfileId,
+        launchProfileLabel: "Default",
+        launchProfileBehavior: "workspace-write / never",
+        sandboxMode: "workspace-write",
+        approvalPolicy: "never",
+        unsafeLaunch: false,
+      });
+    });
+    const registry = new SessionRegistry(createConfig());
+
+    const stalePromise = registry.getOrCreate("123");
+    registry.remove("123");
+    releaseCreate();
+
+    await expect(stalePromise).rejects.toThrow("Session creation for 123 was invalidated");
+    const stale = mockSessionState.sessions[0]!;
+    expect(stale.dispose).toHaveBeenCalledTimes(1);
+    expect(registry.has("123")).toBe(false);
+
+    const fresh = await registry.getOrCreate("123");
+    expect(fresh).not.toBe(stale);
+    expect(mockSessionState.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not resurrect sessions when pending creation resolves after disposeAll", async () => {
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    mockSessionState.create.mockImplementationOnce(async (config: TeleCodexConfig) => {
+      await createGate;
+      return createMockSession({
+        threadId: null,
+        workspace: config.workspace,
+        model: config.codexModel,
+        launchProfileId: config.defaultLaunchProfileId,
+        launchProfileLabel: "Default",
+        launchProfileBehavior: "workspace-write / never",
+        sandboxMode: "workspace-write",
+        approvalPolicy: "never",
+        unsafeLaunch: false,
+      });
+    });
+    const registry = new SessionRegistry(createConfig());
+
+    const stalePromise = registry.getOrCreate("123");
+    registry.disposeAll();
+    releaseCreate();
+
+    await expect(stalePromise).rejects.toThrow("Session creation for 123 was invalidated");
+    const stale = mockSessionState.sessions[0]!;
+    expect(stale.dispose).toHaveBeenCalledTimes(1);
+    expect(registry.has("123")).toBe(false);
   });
 
   it("returns different session instances for different context keys", async () => {
@@ -308,6 +422,47 @@ describe("SessionRegistry", () => {
     );
   });
 
+  it("uses an explicit launch profile option for new sessions", async () => {
+    const registry = new SessionRegistry(createConfig());
+
+    await registry.getOrCreate("mailbox:albert-v3", { launchProfileId: "readonly" });
+
+    expect(mockSessionState.create).toHaveBeenCalledWith(createConfig(), {
+      workspace: undefined,
+      model: undefined,
+      reasoningEffort: undefined,
+      launchProfileId: "readonly",
+      resumeThreadId: undefined,
+    });
+  });
+
+  it("lets an explicit launch profile option override persisted metadata", async () => {
+    const persistPath = path.join("/workspace/base", ".telecodex", "contexts.json");
+    mockFsState.files.set(
+      persistPath,
+      JSON.stringify([
+        {
+          contextKey: "mailbox:albert-v3",
+          threadId: "thread-mailbox",
+          workspace: "/workspace/base",
+          launchProfileId: "default",
+          updatedAt: 10,
+        },
+      ]),
+    );
+    const registry = new SessionRegistry(createConfig());
+
+    await registry.getOrCreate("mailbox:albert-v3", { launchProfileId: "readonly" });
+
+    expect(mockSessionState.create).toHaveBeenCalledWith(createConfig(), {
+      workspace: "/workspace/base",
+      model: undefined,
+      reasoningEffort: undefined,
+      launchProfileId: "readonly",
+      resumeThreadId: "thread-mailbox",
+    });
+  });
+
   it("updates metadata and lists contexts sorted by newest first", async () => {
     const registry = new SessionRegistry(createConfig());
     const first = (await registry.getOrCreate("123")) as any;
@@ -396,6 +551,54 @@ describe("SessionRegistry", () => {
         updatedAt: expect.any(Number),
       },
     ]);
+  });
+
+  it("persists next selected model and effort when they differ from the active thread", async () => {
+    const registry = new SessionRegistry(createConfig());
+    const session = (await registry.getOrCreate("123")) as any;
+
+    session.setInfo({
+      threadId: "thread-a",
+      workspace: "/workspace/a",
+      model: "o3",
+      reasoningEffort: "medium",
+      nextModel: "gpt-5.5",
+      nextReasoningEffort: "xhigh",
+      launchProfileId: "default",
+      launchProfileLabel: "Default",
+      launchProfileBehavior: "workspace-write / never",
+      sandboxMode: "workspace-write",
+      approvalPolicy: "never",
+      unsafeLaunch: false,
+    });
+    registry.updateMetadata("123", session as any);
+
+    expect(registry.listContexts()).toEqual([
+      {
+        contextKey: "123",
+        threadId: "thread-a",
+        workspace: "/workspace/a",
+        model: "o3",
+        reasoningEffort: "medium",
+        nextModel: "gpt-5.5",
+        nextReasoningEffort: "xhigh",
+        launchProfileId: "default",
+        updatedAt: expect.any(Number),
+      },
+    ]);
+
+    const reloaded = new SessionRegistry(createConfig());
+    await reloaded.getOrCreate("123");
+
+    expect(mockSessionState.create).toHaveBeenLastCalledWith(createConfig(), {
+      workspace: "/workspace/a",
+      model: "o3",
+      reasoningEffort: "medium",
+      nextModel: "gpt-5.5",
+      nextReasoningEffort: "xhigh",
+      launchProfileId: "default",
+      resumeThreadId: "thread-a",
+    });
   });
 
   it("removes a context and disposes its session", async () => {

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { friendlyErrorText, translateError } from "../src/error-messages.js";
+import {
+  codexCapacityRetryDelayMs,
+  friendlyErrorText,
+  isRetryableCodexCapacityError,
+  translateError,
+} from "../src/error-messages.js";
 
 describe("error-messages", () => {
   describe("translateError", () => {
@@ -23,6 +28,28 @@ describe("error-messages", () => {
     it("translates rate limit (text)", () => {
       const result = translateError(new Error("Rate limit exceeded"));
       expect(result.userMessage).toContain("Rate limited");
+    });
+
+    it("translates Codex usage cap messages without leaking provider URLs", () => {
+      const result = translateError(
+        new Error(
+          "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Jun 28th, 2026 6:15 PM.",
+        ),
+      );
+
+      expect(result.userMessage).toContain("Codex usage limit");
+      expect(result.userMessage).not.toContain("https://");
+      expect(result.userMessage).not.toContain("chatgpt.com");
+    });
+
+    it("translates Codex usage cap wording without leaking provider URLs", () => {
+      const result = translateError(
+        new Error("Your usage cap is exhausted. See https://chatgpt.com/codex/settings/usage for details."),
+      );
+
+      expect(result.userMessage).toContain("Codex usage limit");
+      expect(result.userMessage).not.toContain("https://");
+      expect(result.userMessage).not.toContain("chatgpt.com");
     });
 
     it("translates 401 unauthorized", () => {
@@ -48,6 +75,11 @@ describe("error-messages", () => {
     it("translates timeout", () => {
       const result = translateError(new Error("Request timeout ETIMEDOUT"));
       expect(result.userMessage).toContain("timed out");
+    });
+
+    it("translates timed out", () => {
+      const result = translateError(new Error("Codex turn timed out after 5ms"));
+      expect(result.userMessage).toBe("Request timed out. Try a shorter prompt or use /retry.");
     });
 
     it("translates abort", () => {
@@ -102,6 +134,29 @@ describe("error-messages", () => {
     it("returns just the user message string", () => {
       const text = friendlyErrorText(new Error("429 too many requests"));
       expect(text).toContain("Rate limited");
+    });
+  });
+
+  describe("retryable Codex capacity classification", () => {
+    it("retries rate limits with the default short delay", () => {
+      const error = new Error("Request failed with status 429");
+
+      expect(isRetryableCodexCapacityError(error)).toBe(true);
+      expect(codexCapacityRetryDelayMs(error, Date.parse("2026-06-24T00:00:00Z"))).toBe(60_000);
+    });
+
+    it("does not auto-retry usage caps that do not include a reset time", () => {
+      const error = new Error("Your usage cap is exhausted. Visit settings to purchase more credits.");
+
+      expect(isRetryableCodexCapacityError(error)).toBe(false);
+      expect(codexCapacityRetryDelayMs(error, Date.parse("2026-06-24T00:00:00Z"))).toBeUndefined();
+    });
+
+    it("retries usage caps only when a reset time is present", () => {
+      const error = new Error("You've hit your usage limit; try again at 2026-06-24T00:10:00Z.");
+
+      expect(isRetryableCodexCapacityError(error)).toBe(true);
+      expect(codexCapacityRetryDelayMs(error, Date.parse("2026-06-24T00:00:00Z"))).toBe(600_000);
     });
   });
 });

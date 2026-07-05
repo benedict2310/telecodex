@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 
 import {
@@ -14,6 +15,42 @@ import {
 } from "./codex-launch.js";
 
 export type ToolVerbosity = "all" | "summary" | "errors-only" | "none";
+export type CodexReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh";
+
+export interface MailboxBridgeConfig {
+  enabled: boolean;
+  persona?: string;
+  personasRoot: string;
+  contextKey?: string;
+  launchProfileId?: string;
+  allowUnsafeLaunchProfile: boolean;
+  pollMs: number;
+  fullScanMs: number;
+  autoReply: boolean;
+  maxMessagesPerTick: number;
+  minSentAt?: string;
+  promptTimeoutMs?: number;
+}
+
+export interface TelegramTransportConfig {
+  enabled: boolean;
+  mcpServerName: string;
+  personasStatePath: string;
+  blockedPersonaPrefixes: string[];
+  autoApproveSends: boolean;
+  startupTimeoutMs: number;
+  toolTimeoutMs: number;
+}
+
+export interface LinearControlConfig {
+  enabled: boolean;
+  mcpServerName: string;
+  allowedIssues: string[];
+  apiKeyPath: string;
+  autoApproveEvidence: boolean;
+  startupTimeoutMs: number;
+  toolTimeoutMs: number;
+}
 
 export interface TeleCodexConfig {
   telegramBotToken: string;
@@ -22,16 +59,26 @@ export interface TeleCodexConfig {
   workspace: string;
   maxFileSize: number;
   codexApiKey?: string;
+  codexPathOverride?: string;
   codexModel?: string;
+  codexReasoningEffort?: CodexReasoningEffort;
+  codexTurnTimeoutMs?: number;
+  codexTurnAbortGraceMs?: number;
   codexSandboxMode: CodexSandboxMode;
   codexApprovalPolicy: CodexApprovalPolicy;
   launchProfiles: CodexLaunchProfile[];
   defaultLaunchProfileId: string;
   enableUnsafeLaunchProfiles: boolean;
   toolVerbosity: ToolVerbosity;
+  streamAgentResponses: boolean;
   showTurnTokenUsage: boolean;
   enableTelegramLogin: boolean;
   enableTelegramReactions: boolean;
+  telegramTextCoalesceMs: number;
+  memoryTranscriptRoot?: string;
+  mailboxBridge: MailboxBridgeConfig;
+  telegramTransport: TelegramTransportConfig;
+  linearControl: LinearControlConfig;
 }
 
 export function loadConfig(): TeleCodexConfig {
@@ -42,7 +89,17 @@ export function loadConfig(): TeleCodexConfig {
   const workspace = resolveWorkspace();
   const maxFileSize = parseMaxFileSize(optionalString(process.env.MAX_FILE_SIZE));
   const codexApiKey = optionalString(process.env.CODEX_API_KEY);
+  const codexPathOverride = parseCodexPathOverride(optionalString(process.env.CODEX_PATH));
   const codexModel = optionalString(process.env.CODEX_MODEL);
+  const codexReasoningEffort = parseReasoningEffort(optionalString(process.env.CODEX_REASONING_EFFORT));
+  const codexTurnTimeoutMs = parseOptionalPositiveIntegerEnv(
+    optionalString(process.env.CODEX_TURN_TIMEOUT_MS),
+    "CODEX_TURN_TIMEOUT_MS",
+  );
+  const codexTurnAbortGraceMs = parseOptionalPositiveIntegerEnv(
+    optionalString(process.env.CODEX_TURN_ABORT_GRACE_MS),
+    "CODEX_TURN_ABORT_GRACE_MS",
+  );
   const codexSandboxMode = parseSandboxMode(optionalString(process.env.CODEX_SANDBOX_MODE));
   const codexApprovalPolicy = parseApprovalPolicy(optionalString(process.env.CODEX_APPROVAL_POLICY));
   const enableUnsafeLaunchProfiles = parseBooleanEnv(
@@ -60,12 +117,27 @@ export function loadConfig(): TeleCodexConfig {
     launchProfiles,
   );
   const toolVerbosity = parseToolVerbosity(optionalString(process.env.TOOL_VERBOSITY));
+  const streamAgentResponses = parseBooleanEnv(optionalString(process.env.STREAM_AGENT_RESPONSES), true);
   const showTurnTokenUsage = parseBooleanEnv(optionalString(process.env.SHOW_TURN_TOKEN_USAGE), false);
   const enableTelegramLogin = parseBooleanEnv(optionalString(process.env.ENABLE_TELEGRAM_LOGIN), true);
   const enableTelegramReactions = parseBooleanEnv(
     optionalString(process.env.ENABLE_TELEGRAM_REACTIONS),
     false,
   );
+  const telegramTextCoalesceMs = parseOptionalNonNegativeIntegerEnv(
+    optionalString(process.env.TELEGRAM_TEXT_COALESCE_MS),
+    0,
+    "TELEGRAM_TEXT_COALESCE_MS",
+  );
+  const memoryTranscriptRoot = parseOptionalAbsolutePath(
+    optionalString(process.env.TRANSCRIPT_ROOT),
+    "TRANSCRIPT_ROOT",
+  );
+  const mailboxBridge = parseMailboxBridgeConfig();
+  const telegramTransport = parseTelegramTransportConfig();
+  const linearControl = parseLinearControlConfig();
+  validateMcpServerNames(telegramTransport, linearControl);
+  validateMailboxBridgeLaunch(mailboxBridge, launchProfiles, defaultLaunchProfileId);
 
   return {
     telegramBotToken,
@@ -74,16 +146,26 @@ export function loadConfig(): TeleCodexConfig {
     workspace,
     maxFileSize,
     codexApiKey,
+    codexPathOverride,
     codexModel,
+    codexReasoningEffort,
+    codexTurnTimeoutMs,
+    codexTurnAbortGraceMs,
     codexSandboxMode,
     codexApprovalPolicy,
     launchProfiles,
     defaultLaunchProfileId,
     enableUnsafeLaunchProfiles,
     toolVerbosity,
+    streamAgentResponses,
     showTurnTokenUsage,
     enableTelegramLogin,
     enableTelegramReactions,
+    telegramTextCoalesceMs,
+    memoryTranscriptRoot,
+    mailboxBridge,
+    telegramTransport,
+    linearControl,
   };
 }
 
@@ -152,6 +234,40 @@ function optionalString(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+function parseCodexPathOverride(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  if (!path.isAbsolute(raw)) {
+    throw new Error("CODEX_PATH must be an absolute path");
+  }
+
+  if (!existsSync(raw)) {
+    throw new Error(`CODEX_PATH does not exist: ${raw}`);
+  }
+
+  try {
+    accessSync(raw, constants.X_OK);
+  } catch {
+    throw new Error(`CODEX_PATH is not executable: ${raw}`);
+  }
+
+  return raw;
+}
+
+function parseOptionalAbsolutePath(raw: string | undefined, name: string): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  if (!path.isAbsolute(raw)) {
+    throw new Error(`${name} must be an absolute path`);
+  }
+
+  return raw;
+}
+
 function parseAllowedUserIds(raw: string): number[] {
   const ids = raw
     .split(",")
@@ -203,6 +319,248 @@ function parseMaxFileSize(raw: string | undefined): number {
   return parsed;
 }
 
+function parsePositiveIntegerEnv(raw: string | undefined, defaultValue: number, name: string): number {
+  if (!raw) {
+    return defaultValue;
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    console.warn(`Invalid ${name} value: "${raw}". Falling back to ${defaultValue}.`);
+    return defaultValue;
+  }
+
+  return parsed;
+}
+
+function parseOptionalNonNegativeIntegerEnv(raw: string | undefined, defaultValue: number, name: string): number {
+  if (!raw) {
+    return defaultValue;
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return parsed;
+}
+
+function parseMailboxBridgeConfig(): MailboxBridgeConfig {
+  const persona = optionalString(process.env.MAILBOX_PERSONA);
+  const enabled = Boolean(persona) && parseBooleanEnv(optionalString(process.env.MAILBOX_ENABLED), true);
+  const personasRoot =
+    optionalString(process.env.PERSONAS_ROOT) ??
+    optionalString(process.env.CLAUDE_PERSONAS_ROOT) ??
+    path.join(homedir(), "personas");
+
+  return {
+    enabled,
+    persona,
+    personasRoot,
+    contextKey: optionalString(process.env.MAILBOX_CONTEXT_KEY),
+    launchProfileId: optionalString(process.env.MAILBOX_LAUNCH_PROFILE_ID),
+    allowUnsafeLaunchProfile: parseBooleanEnv(optionalString(process.env.MAILBOX_ALLOW_UNSAFE_LAUNCH_PROFILE), false),
+    pollMs: parsePositiveIntegerEnv(optionalString(process.env.MAILBOX_POLL_MS), 500, "MAILBOX_POLL_MS"),
+    fullScanMs: parsePositiveIntegerEnv(
+      optionalString(process.env.MAILBOX_FULL_SCAN_MS),
+      10_000,
+      "MAILBOX_FULL_SCAN_MS",
+    ),
+    autoReply: parseBooleanEnv(optionalString(process.env.MAILBOX_AUTO_REPLY), false),
+    maxMessagesPerTick: parsePositiveIntegerEnv(
+      optionalString(process.env.MAILBOX_MAX_MESSAGES_PER_TICK),
+      1,
+      "MAILBOX_MAX_MESSAGES_PER_TICK",
+    ),
+    minSentAt: parseMailboxMinSentAt(optionalString(process.env.MAILBOX_MIN_SENT_AT)),
+    promptTimeoutMs: parseOptionalPositiveIntegerEnv(
+      optionalString(process.env.MAILBOX_PROMPT_TIMEOUT_MS),
+      "MAILBOX_PROMPT_TIMEOUT_MS",
+    ),
+  };
+}
+
+function parseTelegramTransportConfig(): TelegramTransportConfig {
+  const mcpServerName = optionalString(process.env.TELEGRAM_TRANSPORT_MCP_SERVER_NAME) ?? "telegram_transport";
+  if (!isSafeMcpServerName(mcpServerName)) {
+    throw new Error("TELEGRAM_TRANSPORT_MCP_SERVER_NAME must be a safe MCP server name");
+  }
+
+  return {
+    enabled: parseBooleanEnv(optionalString(process.env.TELEGRAM_TRANSPORT_MCP_ENABLED), false),
+    mcpServerName,
+    personasStatePath:
+      optionalString(process.env.TELEGRAM_TRANSPORT_PERSONAS_STATE_PATH) ??
+      path.join(homedir(), "code", "claude", "state", "personas.json"),
+    blockedPersonaPrefixes: parseCommaList(
+      optionalString(process.env.TELEGRAM_TRANSPORT_BLOCKED_PERSONA_PREFIXES),
+      ["dadamia_"],
+    ),
+    autoApproveSends: parseBooleanEnv(
+      optionalString(process.env.TELEGRAM_TRANSPORT_MCP_AUTO_APPROVE_SENDS),
+      false,
+    ),
+    startupTimeoutMs: parsePositiveIntegerEnv(
+      optionalString(process.env.TELEGRAM_TRANSPORT_MCP_STARTUP_TIMEOUT_MS),
+      10_000,
+      "TELEGRAM_TRANSPORT_MCP_STARTUP_TIMEOUT_MS",
+    ),
+    toolTimeoutMs: parsePositiveIntegerEnv(
+      optionalString(process.env.TELEGRAM_TRANSPORT_MCP_TOOL_TIMEOUT_MS),
+      30_000,
+      "TELEGRAM_TRANSPORT_MCP_TOOL_TIMEOUT_MS",
+    ),
+  };
+}
+
+function parseLinearControlConfig(): LinearControlConfig {
+  const enabled = parseBooleanEnv(optionalString(process.env.LINEAR_CONTROL_MCP_ENABLED), false);
+  const mcpServerName = optionalString(process.env.LINEAR_CONTROL_MCP_SERVER_NAME) ?? "linear_control";
+  if (!isSafeMcpServerName(mcpServerName)) {
+    throw new Error("LINEAR_CONTROL_MCP_SERVER_NAME must be a safe MCP server name");
+  }
+
+  const allowedIssues = parseCommaList(optionalString(process.env.LINEAR_CONTROL_ALLOWED_ISSUES), [])
+    .map((issue) => issue.toUpperCase());
+  if (enabled && allowedIssues.length === 0) {
+    throw new Error("LINEAR_CONTROL_ALLOWED_ISSUES must list at least one ALB issue");
+  }
+  for (const issue of allowedIssues) {
+    if (!/^ALB-\d+$/.test(issue)) {
+      throw new Error(`Invalid Linear control issue allowlist entry: ${issue}`);
+    }
+  }
+
+  const apiKeyPath =
+    optionalString(process.env.LINEAR_API_KEY_PATH) ??
+    path.join(homedir(), ".config", "linear", "api_key");
+  if (!path.isAbsolute(apiKeyPath)) {
+    throw new Error("LINEAR_API_KEY_PATH must be an absolute path");
+  }
+
+  return {
+    enabled,
+    mcpServerName,
+    allowedIssues,
+    apiKeyPath,
+    autoApproveEvidence: parseBooleanEnv(
+      optionalString(process.env.LINEAR_CONTROL_MCP_AUTO_APPROVE_EVIDENCE),
+      false,
+    ),
+    startupTimeoutMs: parsePositiveIntegerEnv(
+      optionalString(process.env.LINEAR_CONTROL_MCP_STARTUP_TIMEOUT_MS),
+      10_000,
+      "LINEAR_CONTROL_MCP_STARTUP_TIMEOUT_MS",
+    ),
+    toolTimeoutMs: parsePositiveIntegerEnv(
+      optionalString(process.env.LINEAR_CONTROL_MCP_TOOL_TIMEOUT_MS),
+      30_000,
+      "LINEAR_CONTROL_MCP_TOOL_TIMEOUT_MS",
+    ),
+  };
+}
+
+function validateMcpServerNames(
+  telegramTransport: TelegramTransportConfig,
+  linearControl: LinearControlConfig,
+): void {
+  if (
+    telegramTransport.enabled &&
+    linearControl.enabled &&
+    telegramTransport.mcpServerName === linearControl.mcpServerName
+  ) {
+    throw new Error("Enabled MCP server names must be unique");
+  }
+}
+
+function validateMailboxBridgeLaunch(
+  mailboxBridge: MailboxBridgeConfig,
+  launchProfiles: CodexLaunchProfile[],
+  defaultLaunchProfileId: string,
+): void {
+  if (!mailboxBridge.enabled) {
+    return;
+  }
+
+  if (mailboxBridge.persona && !isSafeMailboxSegment(mailboxBridge.persona)) {
+    throw new Error("MAILBOX_PERSONA must be a safe single path segment");
+  }
+
+  const launchProfileId = mailboxBridge.launchProfileId ?? defaultLaunchProfileId;
+  const profile = findLaunchProfile(launchProfiles, launchProfileId);
+  if (!profile && mailboxBridge.launchProfileId) {
+    throw new Error(`Unknown MAILBOX_LAUNCH_PROFILE_ID: ${mailboxBridge.launchProfileId}`);
+  }
+  if (profile?.sandboxMode === "read-only" && profile.approvalPolicy === "never") {
+    return;
+  }
+  if (profile && mailboxBridge.allowUnsafeLaunchProfile) {
+    if (profile.approvalPolicy !== "never") {
+      throw new Error("MAILBOX_ALLOW_UNSAFE_LAUNCH_PROFILE requires a never approval launch profile");
+    }
+    return;
+  }
+
+  throw new Error("MAILBOX_PERSONA requires a read-only / never launch profile");
+}
+
+function parseMailboxMinSentAt(raw: string | undefined): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  if (parseMailboxTimestampMs(raw) === undefined) {
+    throw new Error("MAILBOX_MIN_SENT_AT must be an ISO or compact UTC timestamp");
+  }
+
+  return raw;
+}
+
+function parseOptionalPositiveIntegerEnv(raw: string | undefined, name: string): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return parsed;
+}
+
+function parseMailboxTimestampMs(value: string): number | undefined {
+  const compact = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(value);
+  const isoUtc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value);
+  if (!compact && !isoUtc) {
+    return undefined;
+  }
+  const normalized = compact
+    ? `${compact[1]}-${compact[2]}-${compact[3]}T${compact[4]}:${compact[5]}:${compact[6]}Z`
+    : value;
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+function isSafeMailboxSegment(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value);
+}
+
+function isSafeMcpServerName(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value);
+}
+
+function parseCommaList(raw: string | undefined, defaultValue: string[]): string[] {
+  if (!raw) {
+    return defaultValue;
+  }
+
+  const values = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return values.length > 0 ? values : defaultValue;
+}
+
 function parseSandboxMode(raw: string | undefined): CodexSandboxMode {
   if (!raw) {
     return "workspace-write";
@@ -235,7 +593,7 @@ function parseApprovalPolicy(raw: string | undefined): CodexApprovalPolicy {
 
 function parseToolVerbosity(raw: string | undefined): ToolVerbosity {
   if (!raw) {
-    return "summary";
+    return "none";
   }
 
   switch (raw) {
@@ -246,9 +604,28 @@ function parseToolVerbosity(raw: string | undefined): ToolVerbosity {
       return raw;
     default:
       console.warn(
-        `Invalid TOOL_VERBOSITY value: "${raw}". Expected one of: all, summary, errors-only, none. Falling back to "summary".`,
+        `Invalid TOOL_VERBOSITY value: "${raw}". Expected one of: all, summary, errors-only, none. Falling back to "none".`,
       );
-      return "summary";
+      return "none";
+  }
+}
+
+function parseReasoningEffort(raw: string | undefined): CodexReasoningEffort | undefined {
+  if (!raw) {
+    return undefined;
+  }
+
+  switch (raw) {
+    case "minimal":
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+      return raw;
+    default:
+      throw new Error(
+        `Invalid CODEX_REASONING_EFFORT: ${raw}. Expected one of minimal, low, medium, high, xhigh`,
+      );
   }
 }
 

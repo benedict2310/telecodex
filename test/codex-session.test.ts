@@ -103,6 +103,7 @@ describe("CodexSessionService", () => {
     maxFileSize: 20 * 1024 * 1024,
     codexApiKey: "codex-key",
     codexModel: "o3",
+    codexReasoningEffort: undefined,
     codexSandboxMode: "workspace-write",
     codexApprovalPolicy: "never",
     launchProfiles: [
@@ -117,9 +118,38 @@ describe("CodexSessionService", () => {
     defaultLaunchProfileId: "default",
     enableUnsafeLaunchProfiles: false,
     toolVerbosity: "summary",
+    streamAgentResponses: true,
     showTurnTokenUsage: false,
     enableTelegramLogin: true,
     enableTelegramReactions: false,
+    mailboxBridge: {
+      enabled: false,
+      persona: undefined,
+      personasRoot: "/Users/albert/personas",
+      contextKey: undefined,
+      pollMs: 500,
+      fullScanMs: 10_000,
+      autoReply: false,
+      maxMessagesPerTick: 1,
+    },
+    telegramTransport: {
+      enabled: false,
+      mcpServerName: "telegram_transport",
+      personasStatePath: "/Users/albert/code/claude/state/personas.json",
+      blockedPersonaPrefixes: ["dadamia_"],
+      autoApproveSends: false,
+      startupTimeoutMs: 10_000,
+      toolTimeoutMs: 30_000,
+    },
+    linearControl: {
+      enabled: false,
+      mcpServerName: "linear_control",
+      allowedIssues: [],
+      apiKeyPath: "/Users/albert/.config/linear/api_key",
+      autoApproveEvidence: false,
+      startupTimeoutMs: 10_000,
+      toolTimeoutMs: 30_000,
+    },
     ...overrides,
   });
 
@@ -129,6 +159,7 @@ describe("CodexSessionService", () => {
     onToolUpdate: vi.fn(),
     onToolEnd: vi.fn(),
     onAgentEnd: vi.fn(),
+    onAgentMessage: vi.fn(),
     onTodoUpdate: vi.fn(),
     onTurnComplete: vi.fn(),
   });
@@ -146,10 +177,13 @@ describe("CodexSessionService", () => {
   });
 
   it("creates the service and starts an initial thread", async () => {
-    const service = await CodexSessionService.create(createConfig());
+    const service = await CodexSessionService.create(
+      createConfig({ codexPathOverride: "/opt/homebrew/bin/codex" }),
+    );
 
     expect(mockState.Codex).toHaveBeenCalledWith(
       expect.objectContaining({
+        codexPathOverride: "/opt/homebrew/bin/codex",
         apiKey: "codex-key",
         config: { approval_policy: "never" },
         env: expect.objectContaining({ CODEX_API_KEY: "codex-key" }),
@@ -208,6 +242,191 @@ describe("CodexSessionService", () => {
       sandboxMode: "read-only",
       approvalPolicy: "never",
       unsafeLaunch: false,
+    });
+  });
+
+  it("applies the configured default reasoning effort to new threads", async () => {
+    const service = await CodexSessionService.create(
+      createConfig({ codexReasoningEffort: "xhigh" }),
+    );
+
+    expect(mockState.codexInstances[0].startThread).toHaveBeenCalledWith({
+      model: "o3",
+      sandboxMode: "workspace-write",
+      workingDirectory: "/workspace/base",
+      approvalPolicy: "never",
+      skipGitRepoCheck: true,
+      modelReasoningEffort: "xhigh",
+    });
+    expect(service.getInfo().reasoningEffort).toBe("xhigh");
+  });
+
+  it("injects the Telegram transport MCP server when direct cross-persona transport is enabled", async () => {
+    await CodexSessionService.create(
+      createConfig({
+        telegramTransport: {
+          enabled: true,
+          mcpServerName: "telegram_transport",
+          personasStatePath: "/Users/albert/code/claude/state/personas.json",
+          blockedPersonaPrefixes: ["dadamia_"],
+          autoApproveSends: true,
+          startupTimeoutMs: 10_000,
+          toolTimeoutMs: 30_000,
+        },
+      }),
+    );
+
+    expect(mockState.Codex).toHaveBeenCalledWith(
+      expect.objectContaining({
+        config: expect.objectContaining({
+          approval_policy: "never",
+          mcp_servers: {
+            telegram_transport: {
+              command: process.execPath,
+              args: expect.arrayContaining([
+                expect.stringMatching(/telegram-transport-mcp-server\.(js|ts)$/),
+              ]),
+              env_vars: [
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_TRANSPORT_PERSONAS_STATE_PATH",
+                "TELEGRAM_TRANSPORT_BLOCKED_PERSONA_PREFIXES",
+              ],
+              default_tools_approval_mode: "approve",
+              enabled_tools: ["send_cross_persona_message"],
+              startup_timeout_sec: 10,
+              tool_timeout_sec: 30,
+            },
+          },
+        }),
+        env: expect.objectContaining({
+          CODEX_API_KEY: "codex-key",
+          TELEGRAM_TRANSPORT_PERSONAS_STATE_PATH: "/Users/albert/code/claude/state/personas.json",
+          TELEGRAM_TRANSPORT_BLOCKED_PERSONA_PREFIXES: "dadamia_",
+        }),
+      }),
+    );
+  });
+
+  it("does not auto-approve Telegram transport MCP sends unless explicitly enabled", async () => {
+    await CodexSessionService.create(
+      createConfig({
+        telegramTransport: {
+          enabled: true,
+          mcpServerName: "telegram_transport",
+          personasStatePath: "/Users/albert/code/claude/state/personas.json",
+          blockedPersonaPrefixes: ["dadamia_"],
+          autoApproveSends: false,
+          startupTimeoutMs: 10_000,
+          toolTimeoutMs: 30_000,
+        },
+      }),
+    );
+
+    const mcpConfig = mockState.createdCodexOptions[0].config.mcp_servers.telegram_transport;
+    expect(mcpConfig).toMatchObject({
+      enabled_tools: ["send_cross_persona_message"],
+    });
+    expect(mcpConfig).not.toHaveProperty("default_tools_approval_mode");
+  });
+
+  it("injects the Linear control MCP server when enabled", async () => {
+    await CodexSessionService.create(
+      createConfig({
+        linearControl: {
+          enabled: true,
+          mcpServerName: "linear_control",
+          allowedIssues: ["ALB-714", "ALB-722"],
+          apiKeyPath: "/Users/albert/.config/linear/api_key",
+          autoApproveEvidence: true,
+          startupTimeoutMs: 10_000,
+          toolTimeoutMs: 30_000,
+        },
+      }),
+    );
+
+    expect(mockState.Codex).toHaveBeenCalledWith(
+      expect.objectContaining({
+        config: expect.objectContaining({
+          approval_policy: "never",
+          mcp_servers: {
+            linear_control: {
+              command: process.execPath,
+              args: expect.arrayContaining([
+                expect.stringMatching(/linear-control-mcp-server\.(js|ts)$/),
+              ]),
+              env_vars: ["LINEAR_API_KEY_PATH", "LINEAR_CONTROL_ALLOWED_ISSUES"],
+              default_tools_approval_mode: "approve",
+              enabled_tools: ["add_linear_evidence"],
+              startup_timeout_sec: 10,
+              tool_timeout_sec: 30,
+            },
+          },
+        }),
+        env: expect.objectContaining({
+          LINEAR_API_KEY_PATH: "/Users/albert/.config/linear/api_key",
+          LINEAR_CONTROL_ALLOWED_ISSUES: "ALB-714,ALB-722",
+        }),
+      }),
+    );
+  });
+
+  it("keeps Telegram transport and Linear control MCP servers isolated when both are enabled", async () => {
+    await CodexSessionService.create(
+      createConfig({
+        telegramTransport: {
+          enabled: true,
+          mcpServerName: "telegram_transport",
+          personasStatePath: "/Users/albert/code/claude/state/personas.json",
+          blockedPersonaPrefixes: ["dadamia_"],
+          autoApproveSends: true,
+          startupTimeoutMs: 10_000,
+          toolTimeoutMs: 30_000,
+        },
+        linearControl: {
+          enabled: true,
+          mcpServerName: "linear_control",
+          allowedIssues: ["ALB-714"],
+          apiKeyPath: "/Users/albert/.config/linear/api_key",
+          autoApproveEvidence: true,
+          startupTimeoutMs: 10_000,
+          toolTimeoutMs: 30_000,
+        },
+      }),
+    );
+
+    expect(mockState.createdCodexOptions[0].config.mcp_servers).toEqual(
+      expect.objectContaining({
+        telegram_transport: expect.objectContaining({
+          enabled_tools: ["send_cross_persona_message"],
+        }),
+        linear_control: expect.objectContaining({
+          enabled_tools: ["add_linear_evidence"],
+        }),
+      }),
+    );
+  });
+
+  it("does not pass raw LINEAR_API_KEY into the Codex child env when Linear control is enabled", async () => {
+    process.env.LINEAR_API_KEY = "raw-linear-key";
+
+    await CodexSessionService.create(
+      createConfig({
+        linearControl: {
+          enabled: true,
+          mcpServerName: "linear_control",
+          allowedIssues: ["ALB-714"],
+          apiKeyPath: "/Users/albert/.config/linear/api_key",
+          autoApproveEvidence: true,
+          startupTimeoutMs: 10_000,
+          toolTimeoutMs: 30_000,
+        },
+      }),
+    );
+
+    expect(mockState.createdCodexOptions[0].env).not.toHaveProperty("LINEAR_API_KEY");
+    expect(mockState.createdCodexOptions[0].env).toMatchObject({
+      LINEAR_API_KEY_PATH: "/Users/albert/.config/linear/api_key",
+      LINEAR_CONTROL_ALLOWED_ISSUES: "ALB-714",
     });
   });
 
@@ -290,8 +509,30 @@ describe("CodexSessionService", () => {
     await service.prompt("hello", callbacks);
 
     expect(callbacks.onTextDelta.mock.calls.map(([delta]) => delta)).toEqual(["Hel", "lo", " world"]);
+    expect(callbacks.onAgentMessage).toHaveBeenCalledWith("Hello world");
     expect(callbacks.onAgentEnd).toHaveBeenCalledTimes(1);
     expect(service.getInfo().threadId).toBe("thread-123");
+  });
+
+  it("reports each completed agent message as a full message snapshot", async () => {
+    const service = await CodexSessionService.create(createConfig());
+    const thread = mockState.createdThreads[0];
+    const callbacks = createCallbacks();
+
+    thread.runStreamed.mockResolvedValueOnce({
+      events: streamEvents([
+        { type: "item.completed", item: { id: "msg-1", type: "agent_message", text: "中间草稿" } },
+        { type: "item.completed", item: { id: "msg-2", type: "agent_message", text: "最终回复" } },
+        { type: "turn.completed", usage },
+      ]),
+    });
+
+    await service.prompt("hello", callbacks);
+
+    expect(callbacks.onAgentMessage.mock.calls.map(([text]) => text)).toEqual([
+      "中间草稿",
+      "最终回复",
+    ]);
   });
 
   it("maps command_execution events to tool callbacks", async () => {
@@ -814,7 +1055,8 @@ describe("CodexSessionService", () => {
     const codexInstance = mockState.codexInstances[0];
 
     service.setReasoningEffort("high");
-    expect(service.getInfo().reasoningEffort).toBe("high");
+    expect(service.getInfo().reasoningEffort).toBeUndefined();
+    expect(service.getInfo().nextReasoningEffort).toBe("high");
 
     await service.newThread();
 
@@ -826,13 +1068,29 @@ describe("CodexSessionService", () => {
       skipGitRepoCheck: true,
       modelReasoningEffort: "high",
     });
+    expect(service.getInfo().reasoningEffort).toBe("high");
+    expect(service.getInfo().nextReasoningEffort).toBeUndefined();
   });
 
-  it("setModel updates the tracked model returned by getInfo", async () => {
+  it("setModel stores the next model without misreporting the active thread model", async () => {
     const service = await CodexSessionService.create(createConfig());
+    const codexInstance = mockState.codexInstances[0];
 
     expect(service.setModel("o4-mini")).toBe("o4-mini");
+    expect(service.getInfo().model).toBe("o3");
+    expect(service.getInfo().nextModel).toBe("o4-mini");
+
+    await service.newThread();
+
+    expect(codexInstance.startThread).toHaveBeenLastCalledWith({
+      model: "o4-mini",
+      sandboxMode: "workspace-write",
+      workingDirectory: "/workspace/base",
+      approvalPolicy: "never",
+      skipGitRepoCheck: true,
+    });
     expect(service.getInfo().model).toBe("o4-mini");
+    expect(service.getInfo().nextModel).toBeUndefined();
   });
 
   it("passes text plus image inputs through to the SDK", async () => {
