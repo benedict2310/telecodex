@@ -18,6 +18,10 @@ const ERROR_PATTERNS: Array<{ pattern: RegExp; message: string }> = [
     message: "Rate limited by the API. Wait a moment and try again.",
   },
   {
+    pattern: /usage.?(?:limit|cap|capped)|purchase more credits|try again at/i,
+    message: "Codex usage limit reached. Wait for quota reset or use an approved fallback profile.",
+  },
+  {
     pattern: /401|unauthorized|authentication|invalid.*api.?key/i,
     message: "Authentication failed. Use /login to re-authenticate or check your API key.",
   },
@@ -30,7 +34,7 @@ const ERROR_PATTERNS: Array<{ pattern: RegExp; message: string }> = [
     message: "Model not available. Use /model to pick a different one.",
   },
   {
-    pattern: /timeout|ETIMEDOUT|ESOCKETTIMEDOUT/i,
+    pattern: /timeout|timed out|ETIMEDOUT|ESOCKETTIMEDOUT/i,
     message: "Request timed out. Try a shorter prompt or use /retry.",
   },
   {

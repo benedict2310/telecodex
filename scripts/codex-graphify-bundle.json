@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "source": "scripts/codex-pre-tool-use-policy.py",
+      "root": "codex_home",
+      "target": "hooks/graphify/codex-pre-tool-use-policy.py",
+      "mode": "0755",
+      "sha256": "cd2a68e49956f9dc0c158c5a0602e3de05643abac625f853175af483eb1397b6"
+    },
+    {
+      "source": "scripts/codex-graphify-turn-context.py",
+      "root": "codex_home",
+      "target": "hooks/graphify/codex-graphify-turn-context.py",
+      "mode": "0755",
+      "sha256": "1e3a64dd3de7d299d3c8036395611f78677286ec5a29356c9dd9e247d10e0ccc"
+    },
+    {
+      "source": "scripts/codex-graphify-skill/SKILL.md",
+      "root": "codex_home",
+      "target": "skills/graphify/SKILL.md",
+      "mode": "0644",
+      "sha256": "41d409d48093b2ffb39846339d458c527ad8cc9f102c0f88a16f57af8804c3aa"
+    },
+    {
+      "source": "scripts/codex-graphify-skill/references/repo-map.json",
+      "root": "codex_home",
+      "target": "skills/graphify/references/repo-map.json",
+      "mode": "0644",
+      "sha256": "c2ee300c57a27aaf30b4c2845f94a45f19eae86526e6be6c458499b3c347c86a"
+    }
+  ]
+}
